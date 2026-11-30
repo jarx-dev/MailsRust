@@ -27,6 +27,9 @@ pub struct Rules {
     pub text_after: String,
     /// addresses never answered, one per line
     pub ignored: String,
+    /// only mail from these domains (and their subdomains) is answered, one per line; never empty,
+    /// as answering every automatic sender starts loops (n8n falls back to its own three)
+    pub domains: String,
     /// unavailable the whole day: in those days the reply goes at any hour, with `text_all_day`
     /// (the hours and the other two texts are kept for later)
     pub all_day: bool,
@@ -52,6 +55,12 @@ impl Rules {
         let a = self.target_address.trim();
         if a.contains(char::is_whitespace) || !matches!(a.split_once('@'), Some((who, domain)) if !who.is_empty() && domain.contains('.') && !domain.contains('@')) {
             return Some(t!("ui.settings.autoresponder.bad_address").into_owned());
+        }
+        // (n8n takes "@firma.pl" and "*.firma.pl" as firma.pl, and these separators too)
+        let domains: Vec<&str> = self.domains.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|d| !d.is_empty()).collect();
+        let domain = |d: &str| d.split('.').count() > 1 && d.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || c == '-'));
+        if domains.is_empty() || !domains.iter().all(|d| domain(d.trim_start_matches(['@', '*', '.']))) {
+            return Some(t!("ui.settings.autoresponder.bad_domains").into_owned());
         }
         if self.all_day && self.text_all_day.trim().is_empty() {
             return Some(t!("ui.settings.autoresponder.no_all_day_text").into_owned());
@@ -172,8 +181,14 @@ mod tests {
         assert_eq!(shown_day("2026-11-19"), "19-11-2026");
         assert_eq!(iso_day(" 19-11-2026 ").as_deref(), Some("2026-11-19"));
         assert_eq!(iso_day("31-02-2026"), None);
-        let ok = Rules { date_start: "2026-11-19".into(), date_end: "2026-11-19".into(), hour_start: 15, hour_end: 13, target_address: "a@b.pl".into(), ..Default::default() };
+        let ok = Rules { date_start: "2026-11-19".into(), date_end: "2026-11-19".into(), hour_start: 15, hour_end: 13, target_address: "a@b.pl".into(), domains: "b.pl".into(), ..Default::default() };
         assert_eq!(ok.problem(), None);
+        assert_eq!(Rules { domains: "firma.pl\n@example.org, *.example.com\n".into(), ..ok.clone() }.problem(), None);
+        assert!(Rules { domains: " \n".into(), ..ok.clone() }.problem().is_some());
+        assert!(Rules { domains: "jan@firma.pl".into(), ..ok.clone() }.problem().is_some());
+        // (n8n would never match these)
+        assert!(Rules { domains: "firma.pl.".into(), ..ok.clone() }.problem().is_some());
+        assert!(Rules { domains: "firma..pl".into(), ..ok.clone() }.problem().is_some());
         assert!(Rules { date_end: "2026-11-18".into(), ..ok.clone() }.problem().is_some());
         let short_year = iso_day("19-11-26").unwrap();
         assert!(Rules { date_start: short_year.clone(), date_end: short_year, ..ok.clone() }.problem().is_some());

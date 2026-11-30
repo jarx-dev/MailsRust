@@ -106,6 +106,8 @@ ui:
       all_day_text_default: "Thank you for your message. From {od} to {do} I am away. I will reply when I am back."
       address: "To address"
       address_hint: "Reply only to mail sent to this address"
+      domains: "Only from domains"
+      domains_hint: "Only senders from these domains (and their subdomains) get the reply, one per line, e.g. example.com"
       before: "Before working hours"
       after: "After working hours"
       texts_hint: "Plain text; an empty line starts a paragraph, addresses become links. {od} {do} {start} {koniec} put in the dates and hours."
@@ -126,6 +128,7 @@ ui:
       bad_dates: "Dates as DD-MM-YYYY, the start not after the end."
       bad_hours: "Hours from 0 to 24, the start different from the end."
       bad_address: "Enter an email address."
+      bad_domains: "Enter the senders' domains, one per line (e.g. example.com)."
       bad_ai: "AI did not return valid settings: %{error}"
       no_all_day_text: "Type the reply for the whole day."
     about:
