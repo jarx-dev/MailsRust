@@ -78,6 +78,7 @@ impl AutoUi {
                 text_before: "Dziękuję za wiadomość. Odpowiem po godzinie {start}:00.\n\nW dniach od {od} do {do} pracuję w godzinach {start}:00–{koniec}:00.".into(),
                 text_after: "Dziękuję za wiadomość. Zajmę się tą sprawą następnego dnia roboczego po {start}:00.".into(),
                 ignored: "biuro@example.com\nfaktury@example.com".into(),
+                domains: "example.com\nexample.org".into(),
                 updated_by: "Poczta 2026-11-18T12:41:11Z".into(),
                 all_day: std::env::var("POCZTA_START").as_deref() == Ok("autoresponder-allday"),
                 text_all_day: "Dziękuję za wiadomość. W dniach od {od} do {do} jestem niedostępny. Odpowiem po powrocie.".into(),
@@ -233,6 +234,9 @@ impl MailApp {
                     ui.end_row();
                     ui.label(t!("ui.settings.autoresponder.address"));
                     ui.add(egui::TextEdit::singleline(&mut r.target_address).desired_width(300.0)).on_hover_text(t!("ui.settings.autoresponder.address_hint"));
+                    ui.end_row();
+                    ui.label(t!("ui.settings.autoresponder.domains"));
+                    ui.add(egui::TextEdit::multiline(&mut r.domains).id_salt("auto-domains").desired_rows(2).desired_width(300.0)).on_hover_text(t!("ui.settings.autoresponder.domains_hint"));
                     ui.end_row();
                     // (the texts that will go: the hours' two are kept for later while the whole day is on;
                     // each field keeps its own id, or one would undo into another's text)

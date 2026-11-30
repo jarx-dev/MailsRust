@@ -107,6 +107,8 @@ ui:
       all_day_text_default: "Dziękuję za wiadomość. W dniach od {od} do {do} jestem niedostępny. Odpowiem po powrocie."
       address: "Na adres"
       address_hint: "Odpowiadaj tylko na maile wysłane na ten adres"
+      domains: "Tylko od domen"
+      domains_hint: "Odpowiedź dostaną tylko nadawcy z tych domen (i ich poddomen), każda w osobnej linii, np. natubay.pl"
       before: "Przed godzinami pracy"
       after: "Po godzinach pracy"
       texts_hint: "Zwykły tekst; pusta linia zaczyna akapit, adresy stają się linkami. {od} {do} {start} {koniec} wstawiają daty i godziny."
@@ -127,6 +129,7 @@ ui:
       bad_dates: "Daty w formacie DD-MM-RRRR, początek nie później niż koniec."
       bad_hours: "Godziny od 0 do 24, początek inny niż koniec."
       bad_address: "Wpisz adres e-mail."
+      bad_domains: "Wpisz domeny nadawców, każdą w osobnej linii (np. natubay.pl)."
       bad_ai: "AI nie zwróciło poprawnych ustawień: %{error}"
       no_all_day_text: "Wpisz treść odpowiedzi na cały dzień."
     about:
