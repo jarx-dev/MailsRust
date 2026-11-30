@@ -200,7 +200,7 @@ pub fn run(args: &[String]) -> bool {
         match crate::autoresponder::fetch(&link) {
             Ok(r) => println!(
                 "autoresponder: on {} | days {}..{} | working hours {}-{} | all day {} | texts {}+{}+{} chars | {} ignored | {} domains | problem: {:?}",
-                r.enabled, r.date_start, r.date_end, r.hour_start, r.hour_end, r.all_day, r.text_before.chars().count(), r.text_after.chars().count(), r.text_all_day.chars().count(), r.ignored.lines().filter(|l| !l.trim().is_empty()).count(), r.domains.lines().filter(|l| !l.trim().is_empty()).count(), r.problem()
+                r.enabled, r.date_start, r.date_end, r.hour_start, r.hour_end, r.all_day, r.text_before.chars().count(), r.text_after.chars().count(), r.text_all_day.chars().count(), r.ignored.lines().filter(|l| !l.trim().is_empty()).count(), r.domains.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|d| !d.is_empty()).count(), r.problem()
             ),
             Err(e) => println!("autoresponder: {e}"),
         }
