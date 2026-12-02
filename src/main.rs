@@ -31,6 +31,7 @@ mod net;
 mod notify;
 mod oauth;
 mod open_file;
+mod otp;
 mod phish;
 mod popup;
 mod prof;
