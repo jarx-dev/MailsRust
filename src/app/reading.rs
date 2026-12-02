@@ -881,6 +881,7 @@ impl MailApp {
             ui.add_space(12.0);
             // (over a message with its header only too: the server's results are in the header)
             self.phish_banner(ui, &m);
+            self.code_bar(ui, &m);
             // A big message stored with its header only: the rest is on its way (or it couldn't be had).
             if m.partial && m.body.is_empty() && m.html_path.is_empty() {
                 ui.add_space(20.0);
@@ -1271,6 +1272,45 @@ impl MailApp {
             });
         if ask {
             self.actions.push(Action::CheckPhishing(m.id));
+        }
+        ui.add_space(6.0);
+    }
+
+    /// A one-time code in the email (`crate::otp`), above the text, with a button that copies it.
+    /// The button then says it was copied, for that message (no timer to repaint).
+    pub(super) fn code_bar(&mut self, ui: &mut Ui, m: &Message) {
+        // (not from the subject alone while the text is still on its way)
+        if matches!(m.folder, Folder::Sent | Folder::Outbox | Folder::Drafts) || m.body.is_empty() {
+            return;
+        }
+        // A reply or forward ("[EXTERNAL] Re: …" too): any code in it is the earlier email's.
+        let s = m.subject.trim_start();
+        let s = s.strip_prefix('[').and_then(|r| r.split_once(']')).map_or(s, |(_, r)| r);
+        if thread_subject(s) != s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ") {
+            return;
+        }
+        let Some(code) = crate::otp::find(&m.subject, &m.body) else { return };
+        let done_key = id(("code_copied", m.id));
+        let done = ui.data(|d| d.get_temp::<bool>(done_key).unwrap_or(false));
+        let mut copy = false;
+        Frame::new()
+            .fill(SURFACE())
+            .stroke(Stroke::new(1.0, BORDER()))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(t!("mail.reading.code")).size(13.0).color(MUTED()));
+                    let shown = ui.add(egui::Label::new(RichText::new(&code).font(semibold(18.0)).color(TEXT())).sense(Sense::click()));
+                    copy = shown.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("mail.reading.code_copy")).clicked();
+                    let label = if done { format!("{}  {}", ic::CHECK, t!("mail.reading.code_copied")) } else { t!("mail.reading.code_copy").to_string() };
+                    copy |= ui.button(label).clicked();
+                });
+            });
+        if copy {
+            ui.ctx().copy_text(code);
+            ui.data_mut(|d| d.insert_temp(done_key, true));
         }
         ui.add_space(6.0);
     }
@@ -1671,6 +1711,7 @@ impl MailApp {
                             });
                         }
                         self.phish_banner(ui, &m);
+                        self.code_bar(ui, &m);
                         self.invitation_bar(ui, &m);
                         ui.add_space(6.0);
                         // the text: formatted (Edge engine) when there is a formatted version

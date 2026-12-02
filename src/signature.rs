@@ -56,24 +56,30 @@ fn images_of(html: &str, m: &Message) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A line that starts the quoted earlier message ("> …", "-----Original Message-----",
+/// "On … wrote:", "W dniu … napisał:").
+pub(crate) fn quote_start(line: &str) -> bool {
+    let t = line.trim();
+    let lower = t.to_lowercase();
+    t.starts_with('>')
+        || t.starts_with("------")
+        || lower.starts_with("-----original")
+        || lower.starts_with("from: ")
+        || lower.starts_with("od: ")
+        || lower.starts_with("wysłane z ")
+        || (lower.starts_with("w dniu ") && lower.ends_with(':'))
+        || (lower.starts_with("dnia ") && lower.ends_with(':'))
+        || (lower.starts_with("on ") && lower.ends_with("wrote:"))
+}
+
 /// The text the person wrote themselves: everything above the quoted earlier message.
 fn own_lines(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     for l in body.lines() {
-        let t = l.trim();
-        let lower = t.to_lowercase();
-        let quote_start = t.starts_with('>')
-            || t.starts_with("------")
-            || lower.starts_with("-----original")
-            || lower.starts_with("from: ")
-            || lower.starts_with("od: ")
-            || lower.starts_with("wysłane z ")
-            || (lower.starts_with("w dniu ") && lower.ends_with(':'))
-            || (lower.starts_with("dnia ") && lower.ends_with(':'))
-            || (lower.starts_with("on ") && lower.ends_with("wrote:"));
-        if quote_start {
+        if quote_start(l) {
             break;
         }
+        let t = l.trim();
         if !t.is_empty() {
             out.push(t.split_whitespace().collect::<Vec<_>>().join(" "));
         }
