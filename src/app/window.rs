@@ -350,8 +350,10 @@ impl MailApp {
         if ctx.input(|i| i.pointer.any_pressed()) {
             self.take_keyboard_back();
         }
-        // (and while a dialog is open: Delete or the arrows there must not act on the mail behind it)
-        if ctx.memory(|m| m.focused().is_some() || m.top_modal_layer().is_some()) {
+        // (and while a dialog or a menu is open: Delete or the arrows there must not act on the
+        // mail behind it, nor change the message under a menu that copies from it; read from
+        // memory: nothing is drawn yet this frame)
+        if ctx.memory(|m| m.focused().is_some() || m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ctx) {
             return;
         }
         let (del, up, down, n, r) = ctx.input(|i| {

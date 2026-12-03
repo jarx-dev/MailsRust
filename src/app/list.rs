@@ -993,6 +993,16 @@ impl MailApp {
             ui.close();
         }
         ui.separator();
+        // what a mail client's "To" field or a note needs, without retyping it
+        if let Some((subject, sender)) = self.msg(id).map(|m| (m.subject.clone(), m.from_addr.clone())) {
+            for (label, text) in [(t!("mail.list.menu_copy_subject"), subject), (t!("mail.list.menu_copy_sender"), sender)] {
+                if !text.trim().is_empty() && ui.button(label).clicked() {
+                    ui.ctx().copy_text(text.clone());
+                    self.flash(&t!("mail.list.copied", text = text));
+                    ui.close();
+                }
+            }
+        }
         if ui
             .button(t!("mail.list.menu_copy_link_ai"))
             .on_hover_text(t!("mail.list.menu_copy_link_ai_tip"))

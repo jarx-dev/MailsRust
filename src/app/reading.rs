@@ -514,6 +514,10 @@ impl MailApp {
             self.thread_unfolded.clear();
             self.thread_open = None;
             self.main_folded = false;
+            // (no "copied" mark carried over to a spot of the new message, and no menu of the
+            // old one left open: its place would now act on, or copy from, this one)
+            ui.data_mut(|d| d.remove::<egui::Id>(id("copied-spot")));
+            egui::Popup::close_all(ui.ctx());
         }
         Frame::new().inner_margin(Margin { left: 20, right: 20, top: 12, bottom: 10 }).show(ui, |ui| {
             // the pane's own width: whatever is above the text, the text keeps this place
@@ -584,7 +588,12 @@ impl MailApp {
                 }
                 right -= used + 6.0;
             }
-            line_f(ui.painter(), Pos2::new(hr.left(), hr.top() + 4.0), &m.subject, semibold(18.0), TEXT(), right - hr.left() - 8.0);
+            let subject_room = right - hr.left() - 8.0;
+            let subject_w = line_f(ui.painter(), Pos2::new(hr.left(), hr.top() + 4.0), &m.subject, semibold(18.0), TEXT(), subject_room).min(subject_room);
+            if !m.subject.trim().is_empty() && subject_w > 0.0 {
+                let sr = ui.interact(Rect::from_min_size(hr.min, Vec2::new(subject_w, hr.height())), id(("subject", m.id)), Sense::click());
+                copy_spot(ui, &sr, &m.subject, || vec![(t!("mail.reading.copy_subject").into_owned(), m.subject.clone())]);
+            }
             ui.add_space(10.0);
             // earlier messages of this conversation, folded to one line each
             let p_thread = crate::prof::span("  reading: conversation");
@@ -605,7 +614,8 @@ impl MailApp {
                 ui.add_space(4.0);
             }
 
-            // Sender line (in a conversation, a click on it folds the message to one line).
+            // Sender line (in a conversation, a click on it folds the message to one line; on the
+            // sender and the addresses a click copies instead).
             let answered_at = self.answered.1.get(&m.id).copied();
             let forward_note = self
                 .forwarded
@@ -668,8 +678,18 @@ impl MailApp {
             let name_w = if text_w - addr_need < 16.0 { 0.0 } else { line_f(ui.painter(), Pos2::new(sr.left() + 60.0, sr.top() + 4.0), &name, semibold(15.0), ACCENT(), text_w - addr_need) };
             let addr_room = text_w - name_w - 6.0;
             let addr_w = if addr.is_empty() || addr_room < 34.0 { 0.0 } else { line_f(ui.painter(), Pos2::new(sr.left() + 66.0 + name_w, sr.top() + 6.0), &addr, small, MUTED(), addr_room) + 6.0 };
-            let who = ui.interact(Rect::from_min_size(Pos2::new(sr.left() + 60.0, sr.top() + 2.0), Vec2::new(name_w + addr_w, 22.0)), id(("from-line", m.id)), Sense::hover());
-            hint_above(ui, &who, &if m.from_name.is_empty() || m.from_name == m.from_addr { m.from_addr.clone() } else { format!("{} <{}>", m.from_name, m.from_addr) });
+            let who = ui.interact(Rect::from_min_size(Pos2::new(sr.left() + 60.0, sr.top() + 2.0), Vec2::new(name_w + addr_w, 22.0)), id(("from-line", m.id)), if m.from_addr.trim().is_empty() { Sense::hover() } else { Sense::click() });
+            let from_full = if m.from_name.is_empty() || m.from_name == m.from_addr { m.from_addr.clone() } else { format!("{} <{}>", m.from_name, m.from_addr) };
+            if m.from_addr.trim().is_empty() {
+                hint_above(ui, &who, &from_full);
+            } else {
+                copy_spot(ui, &who, &from_full, || person_copies(&m.from_name, &m.from_addr));
+            }
+            // (a double click there still opens the message in a window of its own)
+            if who.double_clicked() {
+                self.actions.push(Action::OpenWindow(m.id));
+                self.main_folded = false;
+            }
             let rcpt_key = egui::Id::new(("rcpt-open", m.id));
             let rcpt_open = ui.data(|d| d.get_temp::<bool>(rcpt_key)).unwrap_or(false);
             // (the names are fitted to the room left by the buttons, below)
@@ -767,20 +787,49 @@ impl MailApp {
                 rows.push((next_y - 2.0, &cc_line, &cc_people));
                 next_y += 22.0;
             }
-            // a pointer on a line shows its people's addresses; with more people than shown, a
-            // click on it shows everyone (and folds them again)
-            let more = to_line.contains("  +") || cc_line.contains("  +") || rcpt_open;
+            // a pointer on a line shows its people's addresses; a line with more people than shown
+            // shows everyone on a click (and folds them again), any other line copies them
             for (k, (top, text, people)) in rows.into_iter().enumerate() {
+                // (its own "+N", not the other line's: unfolded, the other line still copies)
+                let more = text.contains("  +");
                 let w = text_width(ui, text, FontId::proportional(13.5)).min(room);
                 let area = Rect::from_min_size(Pos2::new(sr.left() + 60.0, top), Vec2::new(w, 22.0));
-                let r = ui.interact(area, id(("rcpt-line", m.id, k)), if more { Sense::click() } else { Sense::hover() });
+                let r = ui.interact(area, id(("rcpt-line", m.id, k)), if more || people.iter().any(|(_, a)| !a.trim().is_empty()) { Sense::click() } else { Sense::hover() });
                 let mut hint = people.iter().map(|(n, a)| if n == a { a.clone() } else { format!("{n} — {a}") }).collect::<Vec<_>>().join("\n");
+                // a click copies the line's addresses (one person: also with the name on a right
+                // click); people without an address are left out
+                let addressed = || people.iter().filter(|(_, a)| !a.trim().is_empty());
+                let items = || {
+                    let mut items = match addressed().collect::<Vec<_>>().as_slice() {
+                        [(n, a)] => person_copies(n, a),
+                        many => vec![(t!("mail.reading.copy_all").into_owned(), many.iter().map(|(_, a)| a.as_str()).collect::<Vec<_>>().join(", "))],
+                    };
+                    // shortcut: the first 10 people one by one (a menu that fits a small window);
+                    // the unfolded list copies anyone
+                    if addressed().nth(1).is_some() {
+                        items.extend(addressed().take(10).map(|(_, a)| (t!("mail.reading.copy_one", addr = a).into_owned(), a.clone())));
+                    }
+                    items
+                };
+                let any = addressed().next().is_some();
                 if more {
                     hint += &if rcpt_open { t!("mail.reading.rcpt_fold") } else { t!("mail.reading.rcpt_unfold") };
+                    hint_above(ui, &r, &hint);
+                    if any {
+                        copy_menu(&r, items);
+                    }
+                    if r.clone().on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        ui.data_mut(|d| d.insert_temp(rcpt_key, !rcpt_open));
+                    }
+                } else if any {
+                    copy_spot(ui, &r, &hint, items);
+                } else {
+                    hint_above(ui, &r, &hint);
                 }
-                hint_above(ui, &r, &hint);
-                if more && r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    ui.data_mut(|d| d.insert_temp(rcpt_key, !rcpt_open));
+                // (a line that copies took the header's double click: it still opens the window)
+                if !more && r.double_clicked() {
+                    self.actions.push(Action::OpenWindow(m.id));
+                    self.main_folded = false;
                 }
             }
             // a line of its own under the address: when you answered, when you forwarded it and to whom
@@ -1634,8 +1683,16 @@ impl MailApp {
                         }
                         ui.horizontal(|ui| {
                             let w = ui.available_width() - 130.0;
-                            let (tr, _) = ui.allocate_exact_size(Vec2::new(w.max(50.0), 34.0), Sense::hover());
+                            // (a right click copies it; a left one stays the bar's, to move the window)
+                            let (tr, title_resp) = ui.allocate_exact_size(Vec2::new(w.max(50.0), 34.0), Sense::click());
                             line_f(ui.painter(), Pos2::new(tr.left(), tr.top() + 5.0), &title, semibold(18.0), TEXT(), tr.width());
+                            if title_resp.double_clicked() {
+                                let maxed = ui.ctx().input(|inp| inp.viewport().maximized.unwrap_or(false));
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
+                            }
+                            if !m.subject.trim().is_empty() {
+                                copy_menu(&title_resp, || vec![(t!("mail.reading.copy_subject").into_owned(), m.subject.clone())]);
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
                                 let maxed = ui.ctx().input(|inp| inp.viewport().maximized.unwrap_or(false));
@@ -1658,10 +1715,19 @@ impl MailApp {
                         let who = if m.from_name.is_empty() { m.from_addr.clone() } else { format!("{} <{}>", m.from_name, m.from_addr) };
                         let when = format!("{} {}", i18n::date(m.date.date()), m.date.format("%H:%M"));
                         let p = ui.painter();
-                        line_f(p, Pos2::new(sr.left() + 56.0, sr.top() + 4.0), &who, semibold(14.5), ACCENT(), sr.width() - 330.0);
-                        let first = people_in(&m.to).into_iter().next().map(|x| x.0).unwrap_or_else(|| "—".into());
-                        line(p, Pos2::new(sr.left() + 56.0, sr.top() + 26.0), &t!("mail.reading.to_name", name = first), 13.0, MUTED(), sr.width() - 330.0);
+                        let who_w = line_f(p, Pos2::new(sr.left() + 56.0, sr.top() + 4.0), &who, semibold(14.5), ACCENT(), sr.width() - 330.0);
+                        let first = people_in(&m.to).into_iter().next();
+                        let first_name = first.as_ref().map(|x| x.0.clone()).unwrap_or_else(|| "—".into());
+                        let to_w = line(p, Pos2::new(sr.left() + 56.0, sr.top() + 26.0), &t!("mail.reading.to_name", name = first_name), 13.0, MUTED(), sr.width() - 330.0);
                         p.text(Pos2::new(sr.right(), sr.top() + 4.0), Align2::RIGHT_TOP, &when, FontId::proportional(13.5), TEXT());
+                        if !m.from_addr.trim().is_empty() {
+                            let from_r = ui.interact(Rect::from_min_size(Pos2::new(sr.left() + 56.0, sr.top() + 2.0), Vec2::new(who_w, 22.0)), id(("reader-from", r.key)), Sense::click());
+                            copy_spot(ui, &from_r, &who, || person_copies(&m.from_name, &m.from_addr));
+                        }
+                        if let Some((n, a)) = first.as_ref().filter(|(_, a)| !a.trim().is_empty()) {
+                            let to_r = ui.interact(Rect::from_min_size(Pos2::new(sr.left() + 56.0, sr.top() + 24.0), Vec2::new(to_w, 20.0)), id(("reader-to", r.key)), Sense::click());
+                            copy_spot(ui, &to_r, a, || person_copies(n, a));
+                        }
                         let mut x = sr.right() - 12.0;
                         let acts = [
                             (ic::LINK, t!("mail.reading.copy_for_ai")),
@@ -1743,6 +1809,22 @@ impl MailApp {
                                     }
                                 }
                                 Some((v, _)) => {
+                                    // a menu open over the email (copying an address): the view,
+                                    // always on top of the drawing, steps aside from it
+                                    let rect = if ui.ctx().any_popup_open() {
+                                        ui.ctx().memory(|mem| {
+                                            mem.areas()
+                                                .visible_layer_ids()
+                                                .into_iter()
+                                                .filter(|l| l.order == egui::Order::Foreground)
+                                                .filter_map(|l| mem.area_rect(l.id))
+                                                .fold(rect, |area, p| beside(area, p.expand(4.0)))
+                                        })
+                                    } else {
+                                        rect
+                                    };
+                                    // (no room beside the menu: a point, never an endless rect)
+                                    let rect = if rect.is_positive() { rect } else { Rect::from_min_size(avail.min, Vec2::splat(1.0)) };
                                     if r.last != Some(rect) {
                                         crate::webview::place(v, rect);
                                         r.last = Some(rect);
@@ -2007,9 +2089,10 @@ pub(super) fn recipients_row(ui: &mut Ui, msg: u64, to: &str, cc: &str, indent: 
                 let text = if k + 1 < shown { format!("{name}, ") } else { name.clone() };
                 let r = ui.add(egui::Label::new(RichText::new(text).size(size).color(ACCENT())).sense(Sense::click()));
                 // the address above the name (below it the email would cover it); a click copies it
-                hint_above(ui, &r, &t!("mail.reading.click_to_copy", addr = addr));
-                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    ui.ctx().copy_text(addr.clone());
+                if addr.trim().is_empty() {
+                    hint_above(ui, &r, name);
+                } else {
+                    copy_spot(ui, &r, addr, || person_copies(name, addr));
                 }
             }
         }
@@ -2027,6 +2110,59 @@ pub(super) fn recipients_row(ui: &mut Ui, msg: u64, to: &str, cc: &str, indent: 
         ui.data_mut(|d| d.insert_temp(key, !open));
     }
     ui.add_space(2.0);
+}
+
+/// What can be copied of one person: the address, and with a name also "Name <address>" (the
+/// form a mail client's "To" field takes).
+pub(super) fn person_copies(name: &str, addr: &str) -> Vec<(String, String)> {
+    // (no address: nothing to copy, never an empty clipboard)
+    if addr.trim().is_empty() {
+        return vec![];
+    }
+    let mut out = vec![(t!("mail.reading.copy_address").into_owned(), addr.to_string())];
+    if !name.is_empty() && name != addr {
+        // always quoted ("Kowalski, Jan", "Anna [Serwis]"), or a mail client reads it wrong
+        let name = format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
+        out.push((t!("mail.reading.copy_name_address").into_owned(), format!("{name} <{addr}>")));
+    }
+    out
+}
+
+/// The right-click menu of a copyable spot: each (label, text) copies its text. `items` is
+/// called only while the menu is open.
+pub(super) fn copy_menu(resp: &egui::Response, items: impl FnOnce() -> Vec<(String, String)>) {
+    resp.context_menu(|ui| {
+        for (label, text) in items() {
+            if ui.button(label).clicked() {
+                ui.ctx().copy_text(text);
+                ui.close();
+            }
+        }
+    });
+}
+
+/// A spot in a header (subject, sender, address) that copies the first of `items` on a click
+/// and offers all of them on a right click (`items` is called only then). Its hint above says
+/// so, and after a click that it was copied (until the pointer leaves it: no timer to repaint).
+pub(super) fn copy_spot(ui: &Ui, resp: &egui::Response, shown: &str, items: impl Fn() -> Vec<(String, String)>) {
+    let key = id("copied-spot");
+    // (with what is shown: another message's spot in the same place is not "copied")
+    let spot = resp.id.with(shown);
+    let done = ui.data(|d| d.get_temp::<egui::Id>(key)) == Some(spot);
+    if done && !resp.hovered() {
+        ui.data_mut(|d| d.remove::<egui::Id>(key));
+    }
+    if resp.hovered() {
+        let hint = if done { format!("{shown}\n{}  {}", ic::CHECK, t!("mail.reading.code_copied")) } else { t!("mail.reading.click_to_copy", addr = shown).into_owned() };
+        hint_above(ui, resp, &hint);
+    }
+    if resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        if let Some((_, text)) = items().into_iter().next() {
+            ui.ctx().copy_text(text);
+            ui.data_mut(|d| d.insert_temp(key, spot));
+        }
+    }
+    copy_menu(resp, items);
 }
 
 /// A hint shown above a button instead of below it. The formatted email is shown by a separate
