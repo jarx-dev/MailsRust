@@ -110,10 +110,13 @@ impl MailApp {
             .and_then(|m| m.uid.map(|u| (m.account, m.folder, u)));
         if let Some(key @ (acct, folder, uid)) = partial {
             let free = self.fetching_full.get(&key).is_none_or(|failed| *failed && retry);
-            if free && self.account_ref(acct).can_connect() {
+            // (an account removed meanwhile has no sync state to index)
+            let known = acct as usize <= self.store.extra.len();
+            if free && known && self.account_ref(acct).can_connect() && std::env::var("POCZTA_OFFLINE").is_err() {
                 self.fetching_full.insert(key, false);
                 self.busy += 1;
-                net::fetch_full(self.account_for(acct), acct, uid, folder, self.tx.clone(), self.ctx.clone());
+                let validity = (*self.sync_slot(acct, folder)).map_or(0, |s| s.uidvalidity);
+                net::fetch_full(self.account_for(acct), acct, uid, validity, folder, self.tx.clone(), self.ctx.clone());
             }
         }
     }

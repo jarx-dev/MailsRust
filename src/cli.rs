@@ -997,7 +997,14 @@ koniec", rich::image_tag("a@x", 600), rich::image_tag("b@x", 320));
         again.messages[3].body = "Nowa treść".into();
         again.messages[3].on_disk = false;
         again.messages[5].labels.push("Test".into());
+        // saved by an older version with nothing to show (its picture dropped): fetched again
+        let blank = &mut again.messages[7];
+        (blank.body, blank.on_disk, blank.folder) = (String::new(), false, crate::model::Folder::Inbox);
+        blank.html_path.clear();
+        blank.attachments.clear();
+        blank.attachment_files.clear();
         d.save(&mut again, true, None).expect("save");
+        d.forget_pictures_mark();
         drop(d);
         println!("after saving, the text went back to disk: {}", again.messages[3].on_disk && again.messages[3].body.is_empty());
         drop(reader);
@@ -1010,6 +1017,7 @@ koniec", rich::image_tag("a@x", 600), rich::image_tag("b@x", 320));
             back.messages[3].snippet,
             back.messages[5].labels.contains(&"Test".to_string())
         );
+        println!("blank message to fetch again, others not: {}", back.messages[7].partial && back.messages.iter().filter(|m| m.partial).count() == 1);
         println!("file size: {} MB", std::fs::metadata(db::path()).map(|m| m.len() / 1_048_576).unwrap_or(0));
         return true;
     }
@@ -1110,6 +1118,18 @@ koniec", rich::image_tag("a@x", 600), rich::image_tag("b@x", 320));
             }
             None => println!("could not read the test email"),
         }
+        // Apple Mail: only a pasted screenshot, inline, without a Content-ID or any text
+        let raw = "From: Test <t@example.com>\r\nSubject: Zrzut\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"a1\"\r\n\r\n--a1\r\nContent-Disposition: inline; filename=\"Zrzut ekranu.png\"\r\nContent-Type: image/png; name=\"Zrzut ekranu.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--a1--\r\n";
+        let names = net::parse(raw.as_bytes(), false, false).map(|m| m.attachments);
+        println!("inline screenshot listed: {} ({names:?})", names.as_deref() == Some(&["Zrzut ekranu.png".to_string()][..]));
+        // a message forwarded as an attachment: listed once, its own files stay inside it
+        let raw = "From: t@example.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nFwd\r\n--b\r\nContent-Type: message/rfc822; name=\"orig.eml\"\r\nContent-Disposition: attachment; filename=\"orig.eml\"\r\n\r\nSubject: inner\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"c\"\r\n\r\n--c\r\nContent-Type: text/plain\r\n\r\nInner\r\n--c\r\nContent-Type: application/pdf; name=\"r.pdf\"\r\nContent-Disposition: attachment; filename=\"r.pdf\"\r\n\r\nx\r\n--c--\r\n\r\n--b--\r\n";
+        let names = net::parse(raw.as_bytes(), false, false).map(|m| m.attachments);
+        println!("forwarded message listed alone: {} ({names:?})", names.as_deref() == Some(&["orig.eml".to_string()][..]));
+        // a big picture-only message read by its header alone: no empty file listed
+        let raw = "From: t@example.com\r\nMIME-Version: 1.0\r\nContent-Type: image/png; name=\"a.png\"\r\nContent-Disposition: inline; filename=\"a.png\"\r\n\r\n";
+        let names = net::parse(raw.as_bytes(), false, false).map(|m| m.attachments);
+        println!("header alone lists nothing: {} ({names:?})", names.as_deref() == Some(&[][..]));
         // a hostile text of 1 MB of picture sources without an end: read in a moment, not in minutes
         let raw = format!("From: t@example.com\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n<p>{}\r\n", "<img src=cid:".repeat(80_000));
         let t = std::time::Instant::now();

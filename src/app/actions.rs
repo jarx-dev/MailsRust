@@ -118,6 +118,7 @@ impl MailApp {
                             self.next_key += 1;
                             self.readers.push(ReaderWin { key, msg: m, web: None, failed: false, tries: 0, last: None });
                         }
+                        self.fetch_full_if_partial(id, true);
                     }
                 }
                 Action::CopyForAi(id) => {
