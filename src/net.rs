@@ -533,12 +533,17 @@ pub fn special_mailbox(acc: &Account, f: Folder) -> Option<String> {
 }
 
 /// Downloads the full text of one message that was first stored with its header only.
-pub fn fetch_full(account: Account, acct: u32, uid: u32, folder: Folder, tx: Sender<NetResult>, ctx: eframe::egui::Context) {
+/// `uidvalidity`: the folder's numbering the uid was saved under (0: unknown); under another the
+/// number may be another message's, so nothing is fetched.
+pub fn fetch_full(account: Account, acct: u32, uid: u32, uidvalidity: u32, folder: Folder, tx: Sender<NetResult>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
         let res = guarded(|| {
             let mailbox = if folder == Folder::Inbox { "INBOX".to_string() } else { special_mailbox(&account, folder).ok_or_else(|| t!("core.net.folder_missing").into_owned())? };
             let mut session = open_session(&account)?;
-            session.examine(&mailbox).map_err(|e| e.to_string())?;
+            let mbox = session.examine(&mailbox).map_err(|e| e.to_string())?;
+            if uidvalidity != 0 && mbox.uid_validity.is_some_and(|v| v != uidvalidity) {
+                return Err(t!("core.net.message_gone").into_owned());
+            }
             let fetches = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[] FLAGS)").map_err(|e| e.to_string())?;
             let f = fetches.iter().next().ok_or_else(|| t!("core.net.message_gone").into_owned())?;
             let raw = f.body().ok_or_else(|| t!("core.net.empty_reply").into_owned())?;
@@ -1536,7 +1541,11 @@ pub fn parse(raw: &[u8], seen: bool, flagged: bool) -> Option<Message> {
     // Attachments: the name for the list, and the file itself in the cache so it can be opened or saved.
     let mut attachments = Vec::new();
     let mut attachment_files = Vec::new();
-    for p in msg.attachments() {
+    // (a picture Apple Mail puts between the texts, with no id for the HTML to show it by, is
+    // body media to mail-parser, not an attachment: listed here, or the email shows nothing of it;
+    // root(): the parts of a forwarded .eml stay inside it; a big message's header alone has an
+    // empty one, not a file)
+    for p in msg.root().parts().filter(|p| p.is_attachment() || (p.role() == mail_parser::PartRole::MediaBody && !p.raw_body().is_empty())) {
         // leave out the pictures that are shown inside the email: unnamed ones, and named ones the
         // text points at (Outlook names its logos and signature icons image001.png …)
         if let Some(cid) = p.content_id() {

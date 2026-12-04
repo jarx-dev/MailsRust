@@ -13,6 +13,9 @@ const TEXTS: TableDefinition<u64, &str> = TableDefinition::new("texts");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 /// Set in META once the saved attachment lists no longer list the pictures shown in the text.
 const PICTURES_HIDDEN: &str = "pictures_hidden";
+/// Set in META once saved mail with nothing to show (no text, formatting or files) is marked to be
+/// fetched again: a picture placed between the texts without an id was dropped before (Apple Mail).
+const BLANK_REFETCH: &str = "blank_refetch";
 
 /// Reads message texts from the database, from any thread (the texts stay on disk until
 /// a message is opened, and the search reads them from here in the background). It doesn't keep
@@ -125,26 +128,31 @@ impl Db {
             }
             w.commit().map_err(|e| e.to_string())?;
         }
-        // a mailbox without mail holds none listed by older versions: `load`'s one-time fix is
+        // a mailbox without mail holds none listed by older versions: `load`'s one-time fixes are
         // marked done, so it never runs over mail read by this version
         let unmarked_empty = db.begin_read().ok().and_then(|r| {
             let (rows, meta) = (r.open_table(MESSAGES).ok()?, r.open_table(META).ok()?);
-            Some(rows.first().ok()?.is_none() && meta.get(PICTURES_HIDDEN).ok()?.is_none())
+            Some(rows.first().ok()?.is_none() && (meta.get(PICTURES_HIDDEN).ok()?.is_none() || meta.get(BLANK_REFETCH).ok()?.is_none()))
         });
         if unmarked_empty == Some(true) {
             let w = db.begin_write().map_err(|e| e.to_string())?;
-            w.open_table(META).map_err(|e| e.to_string())?.insert(PICTURES_HIDDEN, &[1u8][..]).map_err(|e| e.to_string())?;
+            {
+                let mut meta = w.open_table(META).map_err(|e| e.to_string())?;
+                meta.insert(PICTURES_HIDDEN, &[1u8][..]).map_err(|e| e.to_string())?;
+                meta.insert(BLANK_REFETCH, &[1u8][..]).map_err(|e| e.to_string())?;
+            }
             w.commit().map_err(|e| e.to_string())?;
         }
         Ok(Db { db: std::sync::Arc::new(db), saved_rows: HashMap::new(), saved_texts: HashMap::new(), saved_meta: 0, pictures_hidden: Default::default() })
     }
 
-    /// Mail moved over from the older single-file storage was read by the older rule: `load`'s
-    /// one-time fix runs for it at the next start.
+    /// Mail moved over from the older single-file storage was read by the older rules: `load`'s
+    /// one-time fixes run for it at the next start.
     pub fn forget_pictures_mark(&self) {
         if let Ok(w) = self.db.begin_write() {
             if let Ok(mut meta) = w.open_table(META) {
                 let _ = meta.remove(PICTURES_HIDDEN);
+                let _ = meta.remove(BLANK_REFETCH);
             }
             let _ = w.commit();
         }
@@ -174,6 +182,7 @@ impl Db {
         // once: pictures shown in the text come off the attachment lists of mail saved before
         // (here, before the app has the mailbox, so nothing it shows or holds changes under it)
         let hide_pictures = !matches!(meta.get(PICTURES_HIDDEN), Ok(Some(_)));
+        let refetch_blank = !matches!(meta.get(BLANK_REFETCH), Ok(Some(_)));
         let rows = r.open_table(MESSAGES).ok()?;
         // The messages are read in slices (by number), one slice per processor core; each core
         // reads its slice's details and texts and pairs them up, so nothing waits for anything.
@@ -221,6 +230,20 @@ impl Db {
                                         && !matches!(m.folder, crate::model::Folder::Drafts | crate::model::Folder::Outbox)
                                         && crate::net::hide_shown_pictures(&m.html_path, &m.inline, &mut m.attachments, &mut m.attachment_files);
                                     fresh |= hidden;
+                                    // (fetched again when opened, as a message saved with its header only)
+                                    if refetch_blank
+                                        && m.uid.is_some()
+                                        && !m.partial
+                                        && matches!(m.folder, crate::model::Folder::Inbox | crate::model::Folder::Sent)
+                                        && m.html_path.is_empty()
+                                        && m.attachments.is_empty()
+                                        && m.body_path.is_empty()
+                                        && m.body.is_empty()
+                                        && texts.get(id).ok().flatten().is_none_or(|t| t.value().is_empty())
+                                    {
+                                        m.partial = true;
+                                        fresh = true;
+                                    }
                                     m.on_disk = true;
                                     let rk = if fresh { 0 } else { row_key(&m) };
                                     out.push((id, m, rk, hidden as u64));
@@ -251,9 +274,9 @@ impl Db {
                     messages.push(m);
                 }
             }
-            // excerpts made and pictures taken off just now: written back once, here in the
-            // background, with the mark that the pictures are done (in the same transaction)
-            if !fresh.is_empty() || hide_pictures {
+            // excerpts made, pictures taken off and blank mail marked just now: written back once,
+            // here in the background, with the marks that the one-time fixes are done (same transaction)
+            if !fresh.is_empty() || hide_pictures || refetch_blank {
                 let t = std::time::Instant::now();
                 if let Ok(w) = self.db.begin_write() {
                     if let Ok(mut rows) = w.open_table(MESSAGES) {
@@ -266,9 +289,12 @@ impl Db {
                             }
                         }
                     }
-                    if hide_pictures {
-                        if let Ok(mut meta) = w.open_table(META) {
+                    if let Ok(mut meta) = w.open_table(META) {
+                        if hide_pictures {
                             let _ = meta.insert(PICTURES_HIDDEN, &[1u8][..]);
+                        }
+                        if refetch_blank {
+                            let _ = meta.insert(BLANK_REFETCH, &[1u8][..]);
                         }
                     }
                     let _ = w.commit();

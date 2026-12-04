@@ -1088,6 +1088,13 @@ specjalista ds. Informatyki".into();
                         if let Some(m) = self.msg(oid) {
                             self.hub.update(m);
                         }
+                        // a window opened while it came shows it too (its formatted view made again)
+                        let waiting = |r: &ReaderWin| r.msg.id == oid;
+                        if let Some(m) = self.readers.iter().any(waiting).then(|| self.msg(oid).cloned()).flatten() {
+                            for r in self.readers.iter_mut().filter(|r| waiting(r)) {
+                                (r.msg, r.web, r.failed, r.tries, r.last) = (m.clone(), None, false, 0, None);
+                            }
+                        }
                     }
                 }
                 NetResult::Copies { acct, found } => match found {
