@@ -247,12 +247,23 @@ pub fn cache_dir() -> std::path::PathBuf {
 /// Saves bytes in the cache under a name made from their content; returns the file path.
 pub fn cache_put(bytes: &[u8], ext: &str) -> String {
     use std::hash::{Hash, Hasher};
+    // (`ext` often comes from the email, e.g. a picture's type: only letters and digits, so a
+    // "../" in it can never put the file outside the cache)
+    let ext: String = ext.chars().filter(char::is_ascii_alphanumeric).take(10).collect();
+    let ext = if ext.is_empty() { "bin" } else { ext.as_str() };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     bytes.len().hash(&mut h);
     let path = cache_dir().join(format!("{:016x}.{}", h.finish(), ext));
     if !path.exists() {
-        let _ = std::fs::write(&path, bytes);
+        // written beside it, then renamed: a write cut short (the app closed) never passes for
+        // the file, which `exists` above would take as complete
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let part = std::path::PathBuf::from(format!("{}.{}-{}.part", path.display(), std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        if std::fs::write(&part, bytes).is_ok() {
+            let _ = std::fs::rename(&part, &path);
+        }
+        let _ = std::fs::remove_file(&part);
     }
     path.to_string_lossy().into_owned()
 }

@@ -341,7 +341,7 @@ pub fn run(args: &[String]) -> bool {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
         let t = std::time::Instant::now();
-        net::watch_inbox(store.account.clone(), stop.clone(), tx, eframe::egui::Context::default());
+        net::watch_inbox(store.account.clone(), stop.clone(), Default::default(), tx, eframe::egui::Context::default());
         let secs: u64 = std::env::var("IDLE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
         while t.elapsed().as_secs() < secs {
             if let Ok(w) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
@@ -1130,6 +1130,10 @@ koniec", rich::image_tag("a@x", 600), rich::image_tag("b@x", 320));
         let raw = "From: t@example.com\r\nMIME-Version: 1.0\r\nContent-Type: image/png; name=\"a.png\"\r\nContent-Disposition: inline; filename=\"a.png\"\r\n\r\n";
         let names = net::parse(raw.as_bytes(), false, false).map(|m| m.attachments);
         println!("header alone lists nothing: {} ({names:?})", names.as_deref() == Some(&[][..]));
+        // a picture type written by the sender with "../" in it: the file stays in the cache
+        let p = std::panic::catch_unwind(|| crate::model::cache_put(b"odd", "../../x"));
+        let inside = p.as_ref().is_ok_and(|f| std::path::Path::new(f).parent() == Some(crate::model::cache_dir().as_path()) && std::path::Path::new(f).exists());
+        println!("odd picture type stored in the cache: {inside} ({p:?})");
         // a hostile text of 1 MB of picture sources without an end: read in a moment, not in minutes
         let raw = format!("From: t@example.com\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n<p>{}\r\n", "<img src=cid:".repeat(80_000));
         let t = std::time::Instant::now();

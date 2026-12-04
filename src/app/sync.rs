@@ -1,5 +1,8 @@
 use super::*;
 
+/// Seconds between automatic full checks while every account's waiting (IDLE) connection works.
+const SYNC_BACKUP: f64 = 600.0;
+
 impl MailApp {
     /// A newer build is swapped in when nothing would be lost or disturbed: nothing being written
     /// or sent, and the window minimized, behind other windows for 2 minutes or untouched for 10
@@ -707,17 +710,35 @@ specjalista ds. Informatyki".into();
         self.busy += self.receiving_left.saturating_sub(1);
     }
 
-    /// Checks for new mail on its own every couple of minutes, without the "syncing" bubble.
+    /// Seconds between the automatic full checks. Each signs in anew, so with every account's
+    /// waiting connection in place (it tells of new mail and changes at once) and nothing left
+    /// to download it is only a backup: every 10 minutes instead of 2, five times fewer sign-ins.
+    fn sync_every(&self) -> f64 {
+        use std::sync::atomic::Ordering;
+        let accounts = (0..=self.store.extra.len() as u32).filter(|&a| self.account_ref(a).can_connect()).count();
+        let watching = self.watch.len() == accounts && self.watch.iter().all(|(_, _, live, _)| live.load(Ordering::Relaxed));
+        if watching && !self.sync_unfinished() { SYNC_BACKUP } else { 120.0 }
+    }
+
+    /// A folder's sync stopped after its time limit, with more to download.
+    fn sync_unfinished(&self) -> bool {
+        let mut slots = vec![self.store.sync, self.store.sent_sync, self.store.trash_sync, self.store.junk_sync];
+        for x in &self.store.extra {
+            slots.extend([x.sync, x.sent_sync, x.trash_sync, x.junk_sync]);
+        }
+        slots.iter().any(|s| s.is_some_and(|s| !s.complete))
+    }
+
+    /// Checks for new mail on its own (every `sync_every` seconds), without the "syncing" bubble.
     pub(super) fn auto_sync(&mut self) {
         if self.loading.is_some() || self.read_only || std::env::var("POCZTA_OFFLINE").is_ok() {
             return;
         }
-        const EVERY: f64 = 120.0;
         if self.shot.is_some() || !self.store.account.can_connect() {
             return;
         }
         let now = self.clock();
-        let due = self.last_sync < 0.0 || now - self.last_sync >= EVERY;
+        let due = self.last_sync < 0.0 || now - self.last_sync >= self.sync_every();
         if due && !self.receiving && !self.ops_running && self.pending_ops.is_empty() {
             self.quiet_sync = true;
             self.send_receive();
@@ -737,7 +758,7 @@ specjalista ds. Informatyki".into();
     }
 
     /// New mail at once: a connection waits on the server (IMAP IDLE) and the inbox is fetched
-    /// as soon as the server reports a change (the regular check every 2 minutes stays as a backup).
+    /// as soon as the server reports a change (the regular check stays as a backup: every 10 minutes while it waits, see `sync_every`).
     pub(super) fn watch_inbox(&mut self) {
         use std::sync::atomic::Ordering;
         // the account window edits the sign-in as it is typed: the waiting connections are
@@ -759,7 +780,7 @@ specjalista ds. Informatyki".into();
         } else {
             Vec::new()
         };
-        self.watch.retain(|(w, stop, _)| {
+        self.watch.retain(|(w, stop, ..)| {
             let keep = wanted.iter().any(|(_, x)| x == w);
             if !keep {
                 stop.store(true, Ordering::Relaxed);
@@ -772,9 +793,10 @@ specjalista ds. Informatyki".into();
         for (i, w) in wanted {
             if !self.watch.iter().any(|(x, ..)| *x == w) {
                 let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let live = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let (tx, rx) = channel();
-                net::watch_inbox(self.account_for(i), stop.clone(), tx, self.ctx.clone());
-                self.watch.push((w, stop, rx));
+                net::watch_inbox(self.account_for(i), stop.clone(), live.clone(), tx, self.ctx.clone());
+                self.watch.push((w, stop, live, rx));
             }
         }
         // (what the waiting connections said was taken in by `watched`, earlier in this frame)
@@ -797,7 +819,7 @@ specjalista ds. Informatyki".into();
     /// server renumbered it.
     fn watched(&mut self) -> Option<NetResult> {
         loop {
-            let (key, w) = self.watch.iter().find_map(|(key, _, rx)| rx.try_recv().ok().map(|w| (key.clone(), w)))?;
+            let (key, w) = self.watch.iter().find_map(|(key, _, _, rx)| rx.try_recv().ok().map(|w| (key.clone(), w)))?;
             self.watch_due = true;
             // shortcut: only as good as the app's count of running syncs. After a sync that failed
             // for one account the count stays above zero until the next round, and rounds that
@@ -875,6 +897,9 @@ specjalista ds. Informatyki".into();
                     // the step that only brings Gmail's labels, right after the new mail
                     let labels_only = !sync.flags.is_empty() && sync.window_from.is_none();
                     let first_step = sync.window_from.is_some();
+                    if f == Folder::Inbox {
+                        self.prefetch_due = true;
+                    }
                     if last {
                         self.receiving_left = self.receiving_left.saturating_sub(1);
                         if self.receiving_left == 0 {
@@ -933,14 +958,11 @@ specjalista ds. Informatyki".into();
                     if acct as usize <= self.store.extra.len() {
                         *self.sync_slot(acct, f) = Some(sync.state);
                     }
-                    let mut slots = vec![self.store.sync, self.store.sent_sync, self.store.trash_sync, self.store.junk_sync];
-                    for x in &self.store.extra {
-                        slots.extend([x.sync, x.sent_sync, x.trash_sync, x.junk_sync]);
-                    }
-                    let unfinished = slots.iter().any(|s| s.is_some_and(|s| !s.complete));
+                    let unfinished = self.sync_unfinished();
                     if last && unfinished {
-                        // the sync stopped after its time limit: carry on in a few seconds
-                        self.last_sync = self.clock() - 120.0 + 3.0;
+                        // the sync stopped after its time limit: carry on in a few seconds (the
+                        // short interval holds while anything is unfinished, see `sync_every`)
+                        self.last_sync = self.clock() - self.sync_every() + 3.0;
                     }
                     // Finding messages already here: by server number, or by subject + sender + date.
                     // Looked up in a table instead of going through the whole mailbox each time.
@@ -1056,18 +1078,36 @@ specjalista ds. Informatyki".into();
                         self.selected = self.visible_ids().first().copied();
                     }
                 }
-                NetResult::Full { acct, uid, folder, message } => {
+                NetResult::Full { acct, uid, folder, id, message } => {
+                    let key = (acct, folder, uid);
+                    // (cleared whatever the answer: a key left "on its way" would hold back the account's next batch)
+                    self.prefetching.remove(&key);
+                    self.fetching_full.remove(&key);
+                    // (the next batch, or one held back by this download, can start once it is done)
+                    self.prefetch_due = true;
+                    // only the very message it was asked for, still waiting: one removed, renumbered
+                    // (its number cleared), moved to another account's place or filled in by another
+                    // answer meanwhile takes nothing (ids are never given twice)
+                    if !self.msg(id).is_some_and(|x| x.partial && x.account == acct && x.folder == folder && x.uid == Some(uid)) {
+                        continue;
+                    }
+                    // on screen (the reading pane or a window of its own), or fetched in the background
+                    let shown = self.selected == Some(id) || self.readers.iter().any(|r| r.msg.id == id);
                     let m = match message {
                         Ok(m) => *m,
                         Err(error) => {
                             // kept as failed: the card says so instead of waiting; opening it tries again
-                            self.fetching_full.insert((acct, folder, uid), true);
-                            self.set_status(t!("core.sync.failed", what = t!("core.sync.what_receiving"), error = error).into_owned());
+                            self.fetching_full.insert(key, true);
+                            let text = t!("core.sync.failed", what = t!("core.sync.what_receiving"), error = error).into_owned();
+                            if shown {
+                                self.set_status(text);
+                            } else {
+                                crate::diag::log(text);
+                            }
                             continue;
                         }
                     };
-                    self.fetching_full.remove(&(acct, folder, uid));
-                    if let Some(old) = self.store.messages.iter_mut().find(|x| x.folder == folder && x.account == acct && x.uid == Some(uid)) {
+                    if let Some(old) = self.msg_mut(id) {
                         let oid = old.id;
                         old.body = m.body;
                         // (the text now in memory is the one to save, not the empty one on disk)
@@ -1084,7 +1124,9 @@ specjalista ds. Informatyki".into();
                         if self.html_cache.as_ref().map(|c| c.0) == Some(oid) {
                             self.html_cache = None;
                         }
-                        self.save_now = true;
+                        // (one fetched in the background waits for the regular save: a save per
+                        // message would cost the screen ~60 ms each time)
+                        self.save_now |= shown;
                         if let Some(m) = self.msg(oid) {
                             self.hub.update(m);
                         }
@@ -1230,6 +1272,46 @@ specjalista ds. Informatyki".into();
                     self.rules = Some(list);
                 }
             }
+        }
+        // (after the whole sync, so its connections are closed before another opens; not when a
+        // waiting connection's news is about to start one)
+        if self.prefetch_due && !self.receiving && !self.watch_due {
+            self.prefetch_due = false;
+            self.prefetch_big();
+        }
+    }
+
+    /// The inbox's big messages of the last week, stored with their header only, are downloaded
+    /// in the background (newest first, a few per connection), so opening one doesn't wait for a
+    /// sign-in and a download. One that failed is left to its opening, which tries again.
+    fn prefetch_big(&mut self) {
+        const DAYS: i64 = 7;
+        const AT_ONCE: usize = 10;
+        if self.read_only || self.shot.is_some() || std::env::var("POCZTA_OFFLINE").is_ok() {
+            return;
+        }
+        let since = Local::now().naive_local() - Duration::days(DAYS);
+        let mut wanted: HashMap<u32, Vec<(chrono::NaiveDateTime, u64, u32)>> = HashMap::new();
+        for m in self.store.messages.iter().filter(|m| m.partial && m.folder == Folder::Inbox && m.date >= since) {
+            if let Some(u) = m.uid.filter(|&u| !self.fetching_full.contains_key(&(m.account, Folder::Inbox, u))) {
+                wanted.entry(m.account).or_default().push((m.date, m.id, u));
+            }
+        }
+        for (acct, mut list) in wanted {
+            // (one batch per account at a time: the next sync adds no second connection)
+            let running = self.fetching_full.iter().any(|(&(a, f, _), &failed)| a == acct && f == Folder::Inbox && !failed);
+            if running || acct as usize > self.store.extra.len() || !self.account_ref(acct).can_connect() {
+                continue;
+            }
+            list.sort_unstable_by(|a, b| b.cmp(a));
+            let batch: Vec<(u64, u32)> = list.into_iter().take(AT_ONCE).map(|(_, id, u)| (id, u)).collect();
+            for &(_, u) in &batch {
+                self.fetching_full.insert((acct, Folder::Inbox, u), false);
+                self.prefetching.insert((acct, Folder::Inbox, u));
+            }
+            self.busy += batch.len();
+            let validity = (*self.sync_slot(acct, Folder::Inbox)).map_or(0, |s| s.uidvalidity);
+            net::fetch_full(self.account_for(acct), acct, batch, validity, Folder::Inbox, self.tx.clone(), self.ctx.clone());
         }
     }
 
