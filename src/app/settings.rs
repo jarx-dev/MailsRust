@@ -843,6 +843,10 @@ impl MailApp {
                 for (x, _) in self.pending_ops.iter_mut().filter(|(x, _)| *x > acct) {
                     *x -= 1;
                 }
+                // (downloads on their way name accounts by their old places: their answers are
+                // dropped, see NetResult::Full, and opening a message asks again)
+                self.fetching_full.clear();
+                self.prefetching.clear();
                 self.view_account = 0;
                 self.view = MailView::Folder(Folder::Inbox);
                 self.selected = None;

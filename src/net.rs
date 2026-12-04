@@ -13,8 +13,9 @@ pub enum NetResult {
     SignInFailed(String),
     /// Queued changes were saved on the server.
     Synced,
-    /// The full version of a message that was stored with its header only (or why it couldn't be had).
-    Full { acct: u32, uid: u32, folder: Folder, message: Result<Box<Message>, String> },
+    /// The full version of a message that was stored with its header only (or why it couldn't be had):
+    /// message `id` (number `uid` in `folder` of account `acct`), asked for by that id.
+    Full { acct: u32, uid: u32, folder: Folder, id: u64, message: Result<Box<Message>, String> },
     /// Copied people (DW) of an account's stored mail: (folder, uid, "a@x.pl, b@y.pl").
     Copies { acct: u32, found: Result<Vec<(Folder, u32, String)>, String> },
     /// Gmail's rules of the account `email` read again after `change`. `done`: how many messages
@@ -68,8 +69,9 @@ pub struct Watched {
 /// Watches the inbox on the server (IMAP IDLE): the server says at once when mail comes, the
 /// new mail is read on this very connection and goes to `tx`, so the app shows it in about half
 /// a second instead of when a full check has signed in. Runs on its own connection until
-/// `stop` is set; reconnects after a failure.
-pub fn watch_inbox(account: Account, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, tx: Sender<Watched>, ctx: eframe::egui::Context) {
+/// `stop` is set; reconnects after a failure. `live`: a connection is waiting right now (the
+/// app's full check is then only a backup).
+pub fn watch_inbox(account: Account, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, live: std::sync::Arc<std::sync::atomic::AtomicBool>, tx: Sender<Watched>, ctx: eframe::egui::Context) {
     use std::sync::atomic::Ordering;
     std::thread::spawn(move || {
         let mut wait = 10u64;
@@ -77,13 +79,17 @@ pub fn watch_inbox(account: Account, stop: std::sync::Arc<std::sync::atomic::Ato
         // after a failure: what came while nothing was waiting is asked for once connected again
         let mut again = false;
         while !stop.load(Ordering::Relaxed) {
-            let mut seen = Seen::default();
-            match guarded(|| idle_round(&account, &stop, &tx, &ctx, beat.noop, &mut seen, again)) {
+            let mut seen = Seen { again, ..Default::default() };
+            match guarded(|| idle_round(&account, &stop, &live, &tx, &ctx, beat.noop, &mut seen)) {
                 Ok(()) => {
                     wait = 10;
+                    // shortcut: mail coming in the second between a planned reconnection's two
+                    // connections is left to the next full check (up to 10 minutes while waiting
+                    // works); telling the app here cost a full check of every account per reconnection
                     again = false;
                 }
                 Err(e) => {
+                    live.store(false, Ordering::Relaxed);
                     again = true;
                     // the connection was dropped (not by us): the renewal interval adapts
                     if let Some(last) = seen.last {
@@ -145,11 +151,13 @@ impl Heartbeat {
 struct Seen {
     last: Option<std::time::Instant>,
     longest: std::time::Duration,
+    /// (given) after a failure: what came while nothing was waiting is asked for once connected
+    again: bool,
 }
 
 /// One connection waiting for new mail; ends after 25 minutes (a fresh one is opened then:
 /// Google's sign-in lasts an hour). Each wait lasts `renew` (see `Heartbeat`).
-fn idle_round(acc: &Account, stop: &std::sync::atomic::AtomicBool, tx: &Sender<Watched>, ctx: &eframe::egui::Context, renew: std::time::Duration, seen: &mut Seen, again: bool) -> Result<(), String> {
+fn idle_round(acc: &Account, stop: &std::sync::atomic::AtomicBool, live: &std::sync::atomic::AtomicBool, tx: &Sender<Watched>, ctx: &eframe::egui::Context, renew: std::time::Duration, seen: &mut Seen) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     let mut s = open_session(acc)?;
     // only looked at (EXAMINE): waiting changes nothing on the server
@@ -164,14 +172,19 @@ fn idle_round(acc: &Account, stop: &std::sync::atomic::AtomicBool, tx: &Sender<W
         ctx.request_repaint();
         heard
     };
-    if again {
+    if seen.again {
         tell(Vec::new());
     }
     let started = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) && started.elapsed() < std::time::Duration::from_secs(25 * 60) {
         // the wait is renewed every `renew` (keeps the connection alive through routers)
         let began = std::time::Instant::now();
-        let outcome = s.idle().map_err(|e| e.to_string())?.wait_with_timeout(renew).map_err(|e| e.to_string())?;
+        // (counted as waiting only while the wait itself runs: not while reading or signing in again)
+        let handle = s.idle().map_err(|e| e.to_string())?;
+        live.store(true, Ordering::Relaxed);
+        let outcome = handle.wait_with_timeout(renew);
+        live.store(false, Ordering::Relaxed);
+        let outcome = outcome.map_err(|e| e.to_string())?;
         seen.longest = seen.longest.max(began.elapsed());
         seen.last = Some(std::time::Instant::now());
         if let imap::extensions::idle::WaitOutcome::MailboxChanged = outcome {
@@ -532,28 +545,65 @@ pub fn special_mailbox(acc: &Account, f: Folder) -> Option<String> {
     name
 }
 
-/// Downloads the full text of one message that was first stored with its header only.
-/// `uidvalidity`: the folder's numbering the uid was saved under (0: unknown); under another the
-/// number may be another message's, so nothing is fetched.
-pub fn fetch_full(account: Account, acct: u32, uid: u32, uidvalidity: u32, folder: Folder, tx: Sender<NetResult>, ctx: eframe::egui::Context) {
+/// Downloads the full text of messages first stored with their header only, one after another
+/// on one connection (signing in to Gmail alone can take many seconds); one result per message.
+/// `wanted`: (the app's id, the server's number) of each. `uidvalidity`: the folder's numbering
+/// the numbers were saved under (0: unknown); under another a number may be another message's,
+/// so nothing is fetched.
+pub fn fetch_full(account: Account, acct: u32, wanted: Vec<(u64, u32)>, uidvalidity: u32, folder: Folder, tx: Sender<NetResult>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
-        let res = guarded(|| {
+        let t = std::time::Instant::now();
+        let session = guarded(|| {
             let mailbox = if folder == Folder::Inbox { "INBOX".to_string() } else { special_mailbox(&account, folder).ok_or_else(|| t!("core.net.folder_missing").into_owned())? };
             let mut session = open_session(&account)?;
             let mbox = session.examine(&mailbox).map_err(|e| e.to_string())?;
             if uidvalidity != 0 && mbox.uid_validity.is_some_and(|v| v != uidvalidity) {
                 return Err(t!("core.net.message_gone").into_owned());
             }
-            let fetches = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[] FLAGS)").map_err(|e| e.to_string())?;
-            let f = fetches.iter().next().ok_or_else(|| t!("core.net.message_gone").into_owned())?;
-            let raw = f.body().ok_or_else(|| t!("core.net.empty_reply").into_owned())?;
-            let (seen, flagged) = flag_pair(f);
-            let m = parse(raw, seen, flagged).ok_or_else(|| t!("core.net.unreadable_message").into_owned())?;
-            let _ = session.logout();
-            Ok(m)
+            Ok(session)
         });
-        let _ = tx.send(NetResult::Full { acct, uid, folder, message: res.map(Box::new) });
-        ctx.request_repaint();
+        if session.is_ok() {
+            crate::diag::took("full text: connect + sign in + open folder", t, format!("{} message(s)", wanted.len()));
+        }
+        let mut session = session;
+        for (id, uid) in wanted {
+            let t = std::time::Instant::now();
+            let mut broken = None;
+            let res = match session.as_mut() {
+                Err(e) => Err(e.clone()),
+                // (outer error: a panic; inner: the server's or the connection's answer)
+                Ok(s) => match guarded(|| Ok(s.uid_fetch(uid.to_string(), "(UID BODY.PEEK[] FLAGS)"))) {
+                    // the server refused this one message (NO / BAD): the connection still serves the rest
+                    Ok(Err(e @ (imap::Error::No(_) | imap::Error::Bad(_)))) => Err(e.to_string()),
+                    // (a connection that failed once isn't asked again: the rest fail at once)
+                    Err(e) => {
+                        broken = Some(e.clone());
+                        Err(e)
+                    }
+                    Ok(Err(e)) => {
+                        broken = Some(e.to_string());
+                        Err(e.to_string())
+                    }
+                    Ok(Ok(fetches)) => guarded(|| {
+                        // (the server may slip in news of other messages before the answer)
+                        let mine: Vec<_> = fetches.iter().filter(|f| f.uid == Some(uid)).collect();
+                        let f = mine.iter().find(|f| f.body().is_some()).or(mine.first()).ok_or_else(|| t!("core.net.message_gone").into_owned())?;
+                        let raw = f.body().ok_or_else(|| t!("core.net.empty_reply").into_owned())?;
+                        let (seen, flagged) = flag_pair(f);
+                        crate::diag::took("full text: downloaded", t, format!("{} KB", raw.len() / 1024));
+                        parse(raw, seen, flagged).ok_or_else(|| t!("core.net.unreadable_message").into_owned())
+                    }),
+                },
+            };
+            if let Some(e) = broken {
+                session = Err(e);
+            }
+            let _ = tx.send(NetResult::Full { acct, uid, folder, id, message: res.map(Box::new) });
+            ctx.request_repaint();
+        }
+        if let Ok(mut s) = session {
+            let _ = s.logout();
+        }
     });
 }
 

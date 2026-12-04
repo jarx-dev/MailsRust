@@ -226,6 +226,8 @@ type CalRead = Result<(Vec<Event>, HashSet<String>), String>;
 /// `Invitation::key`), whether an answer was being given, and the answer there (None: no such
 /// meeting or guest) or why it could not be had or given.
 type InviteNews = (String, String, bool, Result<Option<String>, String>);
+/// A connection waiting for new mail: which account, stop, waiting right now, what it tells.
+type Watcher = (String, Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>, Receiver<net::Watched>);
 
 pub struct MailApp {
     store: Store,
@@ -398,6 +400,10 @@ pub struct MailApp {
     db: Option<crate::db::Db>,
     /// big messages whose full text is being downloaded (by account and server number); true: it failed
     fetching_full: HashMap<(u32, Folder, u32), bool>,
+    /// a sync of an inbox finished: its recent big messages are fetched in the background next
+    prefetch_due: bool,
+    /// of those, the ones waiting in a background batch: opening one fetches it at once instead
+    prefetching: std::collections::HashSet<(u32, Folder, u32)>,
     sign_in_error: Option<String>,
     oauth_setup: bool,
     last_scan: f64,
@@ -467,8 +473,8 @@ pub struct MailApp {
     flash: Option<(String, f64)>,
     /// clicks on that note (it lives on a thread of its own)
     popup_click: (Sender<()>, Receiver<()>),
-    /// the connection waiting for new mail on the server: (which account, stop, signals)
-    watch: Vec<(String, Arc<std::sync::atomic::AtomicBool>, Receiver<net::Watched>)>,
+    /// the connection waiting for new mail on the server: (which account, stop, waiting right now, signals)
+    watch: Vec<Watcher>,
     /// the server said something changed: fetch as soon as the current work is done
     watch_due: bool,
     /// messages of the outbox handed to the server and not answered yet (never sent twice)
@@ -692,6 +698,8 @@ impl MailApp {
             finder: crate::finder::Finder::new(search_on),
             db,
             fetching_full: Default::default(),
+            prefetch_due: false,
+            prefetching: Default::default(),
             sign_in_error: None,
             oauth_setup: false,
             last_scan: 0.0,
