@@ -149,7 +149,7 @@ pub fn alias_of(from: &str) -> Option<String> {
 
 /// Whether an address list ("Ann <a@b.pl>, c@d.pl") has `addr` in it, as a whole address.
 pub fn addressed_to(list: &str, addr: &str) -> bool {
-    list.split([',', ';']).any(|p| p.rsplit_once('<').map_or(p, |(_, a)| a.trim_end_matches(['>', ' '])).trim().eq_ignore_ascii_case(addr))
+    list.split([',', ';']).map(str::trim).any(|p| p.rsplit_once('<').map_or(p, |(_, a)| a.trim_end_matches(['>', ' '])).trim().eq_ignore_ascii_case(addr))
 }
 
 /// Whether an alias is the person's own, from the dates of other mail sent to it: at least 5
@@ -433,6 +433,8 @@ mod tests {
         assert_eq!(alias_of("Office+info=Shop.example@Own.example").as_deref(), Some("office@own.example"));
         assert_eq!(alias_of("office+news@own.example"), None);
         assert!(addressed_to("Ann <a@b.pl>, Office@Own.example", "office@own.example"));
+        assert!(addressed_to("Anna <anna@example.com>\t", "anna@example.com"));
+        assert!(!addressed_to("joanna@example.com", "anna@example.com"));
         assert!(!addressed_to("xoffice@own.example; office@own.example.evil.ru", "office@own.example"));
         assert!(!addressed_to("\"office@own.example\" <x@evil.ru>", "office@own.example"));
         // known as own: at least 5 messages over at least 30 days

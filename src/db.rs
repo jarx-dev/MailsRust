@@ -279,12 +279,13 @@ impl Db {
             if !fresh.is_empty() || hide_pictures || refetch_blank {
                 let t = std::time::Instant::now();
                 if let Ok(w) = self.db.begin_write() {
+                    let mut written: Vec<(u64, u64)> = Vec::new();
                     if let Ok(mut rows) = w.open_table(MESSAGES) {
                         for &i in &fresh {
                             let m: &Message = &messages[i];
                             if let Ok(row) = serde_json::to_vec(m) {
                                 if rows.insert(m.id, row.as_slice()).is_ok() {
-                                    self.saved_rows.insert(m.id, row_key(m));
+                                    written.push((m.id, row_key(m)));
                                 }
                             }
                         }
@@ -297,7 +298,11 @@ impl Db {
                             let _ = meta.insert(BLANK_REFETCH, &[1u8][..]);
                         }
                     }
-                    let _ = w.commit();
+                    // (not written: their fingerprints stay 0, so the next save writes them)
+                    match w.commit() {
+                        Ok(()) => self.saved_rows.extend(written),
+                        Err(e) => crate::diag::log(format!("database error: excerpts not written back: {e}")),
+                    }
                 }
                 crate::diag::took("  database: excerpts and attachment lists written back", t, format!("{}", fresh.len()));
             }
@@ -413,7 +418,7 @@ impl Db {
             let mut rows = w.open_table(MESSAGES).map_err(|e| e.to_string())?;
             let mut texts = w.open_table(TEXTS).map_err(|e| e.to_string())?;
             let mut meta = w.open_table(META).map_err(|e| e.to_string())?;
-            for (i, f) in &rows_changed {
+            for (i, _) in &rows_changed {
                 let m = &mut store.messages[*i];
                 // the text goes to its own table, the rest of the message to another
                 let body = std::mem::take(&mut m.body);
@@ -421,18 +426,14 @@ impl Db {
                 m.body = body;
                 let row = row?;
                 rows.insert(m.id, row.as_slice()).map_err(|e| e.to_string())?;
-                self.saved_rows.insert(m.id, *f);
             }
-            for (i, tf) in &texts_changed {
+            for (i, _) in &texts_changed {
                 let m = &store.messages[*i];
                 texts.insert(m.id, m.body.as_str()).map_err(|e| e.to_string())?;
-                self.saved_texts.insert(m.id, *tf);
             }
             for id in &gone {
                 rows.remove(*id).map_err(|e| e.to_string())?;
                 texts.remove(*id).map_err(|e| e.to_string())?;
-                self.saved_rows.remove(id);
-                self.saved_texts.remove(id);
             }
             if !rows_changed.is_empty() || !texts_changed.is_empty() || !gone.is_empty() {
                 crate::diag::log(format!(
@@ -444,10 +445,22 @@ impl Db {
             }
             if meta_f != self.saved_meta {
                 meta.insert("store", bytes.as_slice()).map_err(|e| e.to_string())?;
-                self.saved_meta = meta_f;
             }
         }
         w.commit().map_err(|e| e.to_string())?;
+        // Only now is it in the file: until the commit, a failed write leaves these as they were,
+        // so the next save writes the same again (and no text leaves memory unsaved).
+        for (i, f) in &rows_changed {
+            self.saved_rows.insert(store.messages[*i].id, *f);
+        }
+        for (i, tf) in &texts_changed {
+            self.saved_texts.insert(store.messages[*i].id, *tf);
+        }
+        for id in &gone {
+            self.saved_rows.remove(id);
+            self.saved_texts.remove(id);
+        }
+        self.saved_meta = meta_f;
         // texts now safely in the database go back to disk (only the open one stays)
         for m in store.messages.iter_mut() {
             if !m.on_disk && !m.body.is_empty() && Some(m.id) != keep && self.saved_texts.get(&m.id) == Some(&text_key(&m.body)) {

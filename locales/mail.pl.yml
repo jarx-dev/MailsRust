@@ -233,6 +233,7 @@ mail:
     both_left: "nie udało się usunąć starej reguły ani wycofać nowej — obie są na liście, usuń zbędną (%{e})"
     unsure: "nie wiadomo, czy stara reguła została usunięta — sprawdź listę reguł (%{e})"
     saved_apply_failed: "Reguła zapisana w Gmailu, ale nie udało się zastosować jej do wiadomości w skrzynce: %{e}"
+    too_many: "zastosowano ją tylko do %{n} najnowszych pasujących wiadomości, starsze zostały bez zmian"
   phish:
     title_danger: "Uwaga: ta wiadomość może być próbą phishingu"
     title_suspicious: "Ta wiadomość wygląda podejrzanie"

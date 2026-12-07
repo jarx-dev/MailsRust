@@ -180,8 +180,13 @@ impl MailApp {
     /// Looks for the signature in sent mail (in the background) whenever new sent mail arrived.
     pub(super) fn check_signature(&mut self) {
         if let Some(rx) = &self.sig_rx {
-            if let Ok(found) = rx.try_recv() {
+            if let Ok((email, found)) = rx.try_recv() {
                 self.sig_rx = None;
+                // (looked for another address: the account changed meanwhile, so it is looked for again)
+                if self.store.account.email != email {
+                    self.sig_seen = 0;
+                    return;
+                }
                 let a = &mut self.store.account;
                 match found {
                     Some(f) if a.signature_auto => {
@@ -207,9 +212,10 @@ impl MailApp {
         }
         self.sig_seen = n;
         // newest first; equal times keep the mailbox order, so the sample is the same every time
+        // (the signature is the main account's: only its sent mail is looked at)
         let newest_first = |a: &(NaiveDateTime, usize), b: &(NaiveDateTime, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
         let mut recent: Vec<(NaiveDateTime, usize)> =
-            self.store.messages.iter().enumerate().filter(|(_, m)| m.folder == Folder::Sent).map(|(i, m)| (m.date, i)).collect();
+            self.store.messages.iter().enumerate().filter(|(_, m)| m.folder == Folder::Sent && m.account == 0).map(|(i, m)| (m.date, i)).collect();
         if recent.len() > 40 {
             recent.select_nth_unstable_by(39, newest_first);
             recent.truncate(40);
@@ -217,6 +223,7 @@ impl MailApp {
         recent.sort_unstable_by(newest_first);
         let mut sent: Vec<Message> = recent.iter().map(|&(_, i)| self.store.messages[i].clone()).collect();
         let reader = self.db.as_ref().map(|d| d.reader());
+        let email = self.store.account.email.clone();
         let (tx, rx) = channel();
         self.sig_rx = Some(rx);
         let ctx = self.ctx.clone();
@@ -231,7 +238,7 @@ impl MailApp {
                 }
             }
             let found = std::panic::catch_unwind(|| crate::signature::detect(&sent)).ok().flatten();
-            let _ = tx.send(found);
+            let _ = tx.send((email, found));
             ctx.request_repaint();
         });
     }
@@ -1477,6 +1484,8 @@ Wpisy są **gotowe** i *sprawdzone*:
                 m.cc = c.cc.clone();
                 m.subject = if c.subject.trim().is_empty() { t!("compose.no_subject").into_owned() } else { c.subject.clone() };
                 m.body = c.body.clone();
+                // (the text in memory is the one to save, also when the old one was never read)
+                m.on_disk = false;
                 m.body_path.clear();
                 m.date = Local::now().naive_local();
                 m.sample = false;

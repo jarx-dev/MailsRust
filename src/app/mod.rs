@@ -434,8 +434,9 @@ pub struct MailApp {
     loading: Option<Loading>,
     /// only the newest messages are in `store` yet (the rest still being read); their texts
     preview: Option<crate::db::TextReader>,
-    /// looking for the signature in sent mail (background), and how many sent messages were looked at
-    sig_rx: Option<Receiver<Option<crate::signature::Found>>>,
+    /// looking for the signature in sent mail (background; with the address of the account it was
+    /// looked for), and how many sent messages were looked at
+    sig_rx: Option<Receiver<(String, Option<crate::signature::Found>)>>,
     sig_seen: usize,
     /// formatted versions of conversation messages unfolded in place, by their file (the file
     /// name follows its content, so a draft saved again gets a new entry)
@@ -1404,6 +1405,13 @@ tel.: 600-100-200".into();
                 if let Err(e) = db.save(&mut self.store, dirty, self.selected) {
                     eprintln!("database: {e}");
                     crate::diag::log(format!("database error: {e}"));
+                    // nothing of it counts as written: the next save looks through the messages
+                    // again, and the texts stay in memory
+                    self.db_dirty |= dirty;
+                    // shortcut: redb takes no more writes on this file until it is opened again,
+                    // so the person is asked to start the app again (reopening it here, with the
+                    // fingerprints matched to what the failed commit left, would save it in place)
+                    self.set_status(t!("core.app.save_failed", e = e));
                 }
                 crate::diag::took("app: save to database", t, format!("{} messages", self.store.messages.len()));
                 // the old single-file copy is no longer needed: keep that file small
@@ -2109,6 +2117,10 @@ mod tests {
         let far: super::sync::TopicInfo = [(1, got(at(20, 0))), (3, sent(at(19, 50))), (6, sent(at(20, 40)))].into_iter().collect();
         let map = [("oferta".to_string(), vec![1, 3, 6])].into_iter().collect();
         assert!(super::sync::autoresponder_replies(&map, &far, &labeled).is_empty());
+        // mail to another person whose address ends the same is not a reply to anna@
+        let other: super::sync::TopicInfo = [(1, got(at(20, 0))), (2, (true, at(20, 1), String::new(), "Joanna <joanna@example.com>,".to_string()))].into_iter().collect();
+        let map = [("oferta".to_string(), vec![1, 2])].into_iter().collect();
+        assert!(super::sync::autoresponder_replies(&map, &other, &labeled).is_empty());
     }
 
     /// Settings saved before the language choice existed keep the Polish interface; a fresh
