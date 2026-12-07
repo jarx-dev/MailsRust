@@ -566,8 +566,7 @@ impl MailApp {
         let db: Option<crate::db::Db> = None;
         let (store, loading) = if real {
             let lrx = preload.unwrap_or_else(start_loading);
-            let empty = Store { messages: vec![], events: vec![], account: Default::default(), has_real_mail: true, ..Store::sample() };
-            (empty, Some(lrx))
+            (Store::empty(), Some(lrx))
         } else {
             (Store::sample(), None)
         };

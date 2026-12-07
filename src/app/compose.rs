@@ -211,19 +211,32 @@ impl MailApp {
             return;
         }
         self.sig_seen = n;
-        // the signature is the main account's: only its sent mail is looked at
-        let mut recent: Vec<(NaiveDateTime, u64)> = self.store.messages.iter().filter(|m| m.folder == Folder::Sent && m.account == 0).map(|m| (m.date, m.id)).collect();
-        recent.sort_by(|a, b| b.0.cmp(&a.0));
-        recent.truncate(40);
-        for (_, id) in &recent {
-            self.ensure_body(*id);
+        // newest first; equal times keep the mailbox order, so the sample is the same every time
+        // (the signature is the main account's: only its sent mail is looked at)
+        let newest_first = |a: &(NaiveDateTime, usize), b: &(NaiveDateTime, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+        let mut recent: Vec<(NaiveDateTime, usize)> =
+            self.store.messages.iter().enumerate().filter(|(_, m)| m.folder == Folder::Sent && m.account == 0).map(|(i, m)| (m.date, i)).collect();
+        if recent.len() > 40 {
+            recent.select_nth_unstable_by(39, newest_first);
+            recent.truncate(40);
         }
-        let sent: Vec<Message> = recent.iter().filter_map(|(_, id)| self.msg(*id).cloned()).collect();
+        recent.sort_unstable_by(newest_first);
+        let mut sent: Vec<Message> = recent.iter().map(|&(_, i)| self.store.messages[i].clone()).collect();
+        let reader = self.db.as_ref().map(|d| d.reader());
         let email = self.store.account.email.clone();
         let (tx, rx) = channel();
         self.sig_rx = Some(rx);
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
+            crate::diag::background_thread();
+            if let Some(r) = reader {
+                for m in &mut sent {
+                    if m.on_disk {
+                        m.body = r.text(m.id).unwrap_or_default();
+                        m.on_disk = false;
+                    }
+                }
+            }
             let found = std::panic::catch_unwind(|| crate::signature::detect(&sent)).ok().flatten();
             let _ = tx.send((email, found));
             ctx.request_repaint();

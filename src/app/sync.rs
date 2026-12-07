@@ -469,8 +469,18 @@ specjalista ds. Informatyki".into();
     /// Groups all messages by conversation subject, on another thread (it takes a moment with
     /// tens of thousands of messages); opening a message then finds its conversation at once.
     pub(super) fn start_topics(&mut self) {
-        // (id, subject, sent by me, date, sender, recipients, answered by the autoresponder)
-        let subjects: Vec<(u64, String, bool, NaiveDateTime, String, String, bool)> = self
+        struct TopicInput {
+            id: u64,
+            subject: String,
+            sent: bool,
+            date: NaiveDateTime,
+            from: String,
+            to: String,
+            cc: String,
+            auto: bool,
+        }
+        // Lowercasing and joining recipients happen on the background thread, off the UI thread.
+        let subjects: Vec<TopicInput> = self
             .store
             .messages
             .iter()
@@ -478,7 +488,16 @@ specjalista ds. Informatyki".into();
             .map(|x| {
                 let sent = x.folder == Folder::Sent;
                 let auto = !sent && x.labels.iter().any(|l| l.eq_ignore_ascii_case(crate::autoresponder::LABEL));
-                (x.id, x.subject.clone(), sent, x.date, if sent { String::new() } else { x.from_addr.to_lowercase() }, if sent { format!("{},{}", x.to, x.cc).to_lowercase() } else { String::new() }, auto)
+                TopicInput {
+                    id: x.id,
+                    subject: x.subject.clone(),
+                    sent,
+                    date: x.date,
+                    from: if sent { String::new() } else { x.from_addr.clone() },
+                    to: if sent { x.to.clone() } else { String::new() },
+                    cc: if sent { x.cc.clone() } else { String::new() },
+                    auto,
+                }
             })
             .collect();
         let sig = self.struct_sig;
@@ -486,17 +505,26 @@ specjalista ds. Informatyki".into();
         self.topics_rx = Some(rx);
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
+            crate::diag::background_thread();
             let t = std::time::Instant::now();
             let mut map: HashMap<String, Vec<u64>> = HashMap::new();
             let mut info: TopicInfo = HashMap::new();
             let mut fwd: std::collections::HashSet<u64> = std::collections::HashSet::new();
             let mut auto_answered: std::collections::HashSet<u64> = std::collections::HashSet::new();
-            for (id, subj, sent, date, from, rcpt, auto) in subjects {
+            for TopicInput { id, subject: subj, sent, date, from, to, cc, auto } in subjects {
                 if sent && is_forward_subject(&subj) {
                     fwd.insert(id);
                 }
                 let topic = thread_subject(&subj);
                 if topic.len() >= 3 {
+                    let from = if sent { String::new() } else { from.to_lowercase() };
+                    let rcpt = if !sent {
+                        String::new()
+                    } else if cc.is_empty() {
+                        to.to_lowercase()
+                    } else {
+                        format!("{to},{cc}").to_lowercase()
+                    };
                     map.entry(topic).or_default().push(id);
                     info.insert(id, (sent, date, from, rcpt));
                     if auto {
@@ -546,6 +574,11 @@ specjalista ds. Informatyki".into();
                 }
             }
             crate::diag::took("conversations grouped", t, format!("{} conversations, {} answered messages", map.len(), answered.len()));
+            drop(info);
+            drop(fwd);
+            drop(auto_answered);
+            drop(automatic);
+            crate::diag::give_back_memory();
             let _ = tx.send((sig, map, answered, forwarded));
             ctx.request_repaint();
         });
@@ -591,27 +624,54 @@ specjalista ds. Informatyki".into();
 
     /// Starts receiving the mail of one account (inbox, then sent mail, the bin and spam).
     pub(super) fn start_receive(&mut self, a: u32) {
+        let mut known_inbox: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut known_sent: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut known_trash: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut known_junk: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for m in &self.store.messages {
+            if m.account != a {
+                continue;
+            }
+            let Some(u) = m.uid else { continue };
+            match m.folder {
+                Folder::Inbox => {
+                    known_inbox.insert(u);
+                }
+                Folder::Sent => {
+                    known_sent.insert(u);
+                }
+                Folder::Trash => {
+                    known_trash.insert(u);
+                }
+                Folder::Junk => {
+                    known_junk.insert(u);
+                }
+                _ => {}
+            }
+        }
         let mut state = *self.sync_slot(a, Folder::Inbox);
         if let Some(s) = state.as_mut() {
             if s.oldest_uid == 0 {
-                s.oldest_uid = self.store.messages.iter().filter(|m| m.folder == Folder::Inbox && m.account == a).filter_map(|m| m.uid).min().unwrap_or(0);
+                s.oldest_uid = known_inbox.iter().copied().min().unwrap_or(0);
             }
         }
-        let known: std::collections::HashSet<u32> = self.store.messages.iter().filter(|m| m.folder == Folder::Inbox && m.account == a).filter_map(|m| m.uid).collect();
-        let others: Vec<(Folder, Option<net::SyncState>, std::collections::HashSet<u32>)> = [Folder::Sent, Folder::Trash, Folder::Junk]
-            .into_iter()
-            .map(|f| {
-                let known: std::collections::HashSet<u32> = self.store.messages.iter().filter(|m| m.folder == f && m.account == a).filter_map(|m| m.uid).collect();
-                let mut st = *self.sync_slot(a, f);
-                if let Some(s) = st.as_mut() {
-                    if s.oldest_uid == 0 {
-                        s.oldest_uid = known.iter().copied().min().unwrap_or(0);
-                    }
+        let others: Vec<(Folder, Option<net::SyncState>, std::collections::HashSet<u32>)> = [
+            (Folder::Sent, known_sent),
+            (Folder::Trash, known_trash),
+            (Folder::Junk, known_junk),
+        ]
+        .into_iter()
+        .map(|(f, known)| {
+            let mut st = *self.sync_slot(a, f);
+            if let Some(s) = st.as_mut() {
+                if s.oldest_uid == 0 {
+                    s.oldest_uid = known.iter().copied().min().unwrap_or(0);
                 }
-                (f, st, known)
-            })
-            .collect();
-        net::receive(self.account_for(a), a, state, known, others, self.tx.clone(), self.ctx.clone());
+            }
+            (f, st, known)
+        })
+        .collect();
+        net::receive(self.account_for(a), a, state, known_inbox, others, self.tx.clone(), self.ctx.clone());
     }
 
     /// Remembers a change to make on the server too, for messages that came from the server's inbox.

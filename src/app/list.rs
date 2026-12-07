@@ -142,31 +142,39 @@ impl MailApp {
         self.last_check = now;
         // (`lsig`: the messages the autoresponder answered; it regroups conversations, since the
         // label decides which replies are yours, but does not rebuild the search index as `ssig` does)
-        let (ssig, lsig) = self.store.messages.iter().fold((self.store.messages.len() as u64, 0u64), |(h, l), m| {
-            let x = m.id
-                ^ ((m.folder as u64) << 40)
-                ^ (m.subject.len() as u64).rotate_left(23)
-                ^ ((m.snippet.len() as u64) << 1 | m.partial as u64).rotate_left(31)
-                ^ (m.date.and_utc().timestamp() as u64).rotate_left(17);
-            let auto = m.labels.iter().any(|t| t.eq_ignore_ascii_case(crate::autoresponder::LABEL));
-            (h.wrapping_mul(0x100000001B3).wrapping_add(x), if auto { l.wrapping_mul(0x100000001B3).wrapping_add(m.id) } else { l })
+        let n = self.store.messages.len() as u64;
+        let (ssig, lsig, sig) = self.store.messages.iter().fold((n, 0u64, n), |(h, l, s), m| {
+            let folder_bits = (m.folder as u64) << 40;
+            let snip_bits = (m.snippet.len() as u64) << 1 | m.partial as u64;
+            let date_bits = (m.date.and_utc().timestamp() as u64).rotate_left(17);
+            let x = m.id ^ folder_bits ^ (m.subject.len() as u64).rotate_left(23) ^ snip_bits.rotate_left(31) ^ date_bits;
+            let mut auto = false;
+            let mut label_lens = 0u64;
+            for t in &m.labels {
+                label_lens += t.len() as u64;
+                if !auto && t.eq_ignore_ascii_case(crate::autoresponder::LABEL) {
+                    auto = true;
+                }
+            }
+            let y = m.id
+                ^ snip_bits.rotate_left(29)
+                ^ folder_bits
+                ^ ((m.read as u64) << 48)
+                ^ ((m.flagged as u64) << 49)
+                ^ ((m.labels.len() as u64) << 50)
+                ^ date_bits
+                ^ (label_lens << 56);
+            (
+                h.wrapping_mul(0x100000001B3).wrapping_add(x),
+                if auto { l.wrapping_mul(0x100000001B3).wrapping_add(m.id) } else { l },
+                s.wrapping_mul(0x100000001B3).wrapping_add(y),
+            )
         });
         if ssig != self.struct_sig || lsig != self.labels_sig {
             self.struct_sig = ssig;
             self.labels_sig = lsig;
             self.start_topics();
         }
-        let sig = self.store.messages.iter().fold(self.store.messages.len() as u64, |h, m| {
-            let x = m.id
-                ^ ((m.snippet.len() as u64) << 1 | m.partial as u64).rotate_left(29)
-                ^ ((m.folder as u64) << 40)
-                ^ ((m.read as u64) << 48)
-                ^ ((m.flagged as u64) << 49)
-                ^ ((m.labels.len() as u64) << 50)
-                ^ (m.date.and_utc().timestamp() as u64).rotate_left(17)
-                ^ (m.labels.iter().map(|l| l.len() as u64).sum::<u64>() << 56);
-            h.wrapping_mul(0x100000001B3).wrapping_add(x)
-        });
         if sig != self.msg_sig || self.index.len() != self.store.messages.len() {
             self.db_dirty = true;
             self.msg_sig = sig;
@@ -202,6 +210,7 @@ impl MailApp {
         // label → the own folders it belongs to, and the folders one message reached
         let mut folder_of: HashMap<&str, Vec<usize>> = HashMap::new();
         let mut hits: Vec<usize> = Vec::new();
+        let mut groups: Vec<&str> = Vec::new();
         let mut folder_count = [0usize; 16];
         let mut folder_unread = [0usize; 16];
         for m in &self.store.messages {
@@ -258,7 +267,7 @@ impl MailApp {
                     *group_total.entry(l.split_once('/').map(|x| x.0).unwrap_or(l)).or_default() += 1;
                 }
                 _ => {
-                    let mut groups: Vec<&str> = Vec::new();
+                    groups.clear();
                     for l in &m.labels {
                         *tags.entry(l.as_str()).or_default() += 1;
                         let g = l.split_once('/').map(|x| x.0).unwrap_or(l);
@@ -266,7 +275,7 @@ impl MailApp {
                             groups.push(g);
                         }
                     }
-                    for g in groups {
+                    for &g in &groups {
                         *group_total.entry(g).or_default() += 1;
                     }
                 }
@@ -627,6 +636,11 @@ impl MailApp {
             }
         }
         let mut in_folder: HashMap<&str, bool> = HashMap::new();
+        let (week_ago, me, login) = if q.is_empty() && self.view == MailView::NoReply {
+            self.reply_window()
+        } else {
+            (NaiveDateTime::MIN, String::new(), String::new())
+        };
         let mut v: Vec<&Message> = self
             .store
             .messages
@@ -641,7 +655,7 @@ impl MailApp {
                     // (the message open now stays, though read, until another one is chosen)
                     MailView::Unread => (!m.read || self.selected == Some(m.id)) && !matches!(m.folder, Folder::Trash | Folder::Junk),
                     MailView::Flagged => m.flagged && m.folder != Folder::Trash && m.account == 0,
-                    MailView::NoReply => self.waits_for_reply(m),
+                    MailView::NoReply => self.waits_for_reply_since(m, week_ago, &me, &login),
                     MailView::Label => {
                         m.folder != Folder::Trash
                             && m.account == self.view_account
@@ -667,27 +681,40 @@ impl MailApp {
         v
     }
 
+    /// Parameters hoisted once outside 78k-message scans for `waits_for_reply_since`.
+    pub(super) fn reply_window(&self) -> (NaiveDateTime, String, String) {
+        let week_ago = Local::now().naive_local() - Duration::days(7);
+        let acc = self.account_ref(0);
+        (week_ago, acc.email.trim().to_lowercase(), acc.username.trim().to_lowercase())
+    }
+
     /// Received in the last 7 days, not answered, from a person (not an automatic sender).
     pub(super) fn waits_for_reply(&self, m: &Message) -> bool {
-        // ("Bez odpowiedzi": the main account only; only "Nieprzeczytane" joins every account)
-        if m.account != 0 || m.folder != Folder::Inbox || self.answered.1.contains_key(&m.id) || self.prefs.no_reply_needed.contains(&m.id) {
+        // (the reading pane asks for every message drawn: most leave before the clock is read)
+        if m.account != 0 || m.folder != Folder::Inbox {
             return false;
         }
-        let week_ago = Local::now().naive_local() - Duration::days(7);
-        if m.date < week_ago {
+        let (week_ago, me, login) = self.reply_window();
+        self.waits_for_reply_since(m, week_ago, &me, &login)
+    }
+
+    pub(super) fn waits_for_reply_since(&self, m: &Message, week_ago: NaiveDateTime, me: &str, login: &str) -> bool {
+        // ("Bez odpowiedzi": the main account only; only "Nieprzeczytane" joins every account)
+        // Check account, folder and date first so 99%+ of old mail skips map lookups and allocations.
+        if m.account != 0 || m.folder != Folder::Inbox || m.date < week_ago {
+            return false;
+        }
+        if self.answered.1.contains_key(&m.id) || self.prefs.no_reply_needed.contains(&m.id) {
             return false;
         }
         let from = m.from_addr.to_lowercase();
-        let acc = self.account_ref(m.account);
-        let me = acc.email.trim().to_lowercase();
         if from.is_empty() || (!me.is_empty() && from == me) {
             return false;
         }
         // only what was written to you (you in "Do"), not copies or mail to a list or to others
         // (whole addresses: "joann@x.pl" is not "ann@x.pl"; lowercased like `me`, also beyond ASCII)
         let to = m.to.to_lowercase();
-        let login = acc.username.trim().to_lowercase();
-        let to_me = (!me.is_empty() && crate::phish::addressed_to(&to, &me)) || (login.contains('@') && crate::phish::addressed_to(&to, &login));
+        let to_me = (!me.is_empty() && crate::phish::addressed_to(&to, me)) || (login.contains('@') && crate::phish::addressed_to(&to, login));
         if !to_me {
             return false;
         }
@@ -1181,17 +1208,45 @@ pub(super) fn short_people(list: &str) -> String {
 }
 
 pub(super) fn thread_subject(s: &str) -> String {
-    let mut t = s.trim().to_lowercase();
-    loop {
-        let Some(colon) = t.find(':').filter(|i| *i <= 10) else { break };
-        let head: String = t[..colon].chars().filter(|c| !c.is_ascii_digit() && !"[]() ".contains(*c)).collect();
-        if ["re", "fw", "fwd", "odp", "pd", "aw", "wg", "tr", "rv", "sv", "vs"].contains(&head.as_str()) {
-            t = t[colon + 1..].trim_start().to_string();
+    // Other alphabets keep lowercasing the whole subject first: a Greek Σ ends a word by the
+    // letters before it, even across "Re:", so cutting the prefix first would change the result.
+    if !s.is_ascii() {
+        let mut t = s.trim().to_lowercase();
+        while let Some(colon) = t.find(':').filter(|i| *i <= 10) {
+            let head: String = t[..colon].chars().filter(|c| !c.is_ascii_digit() && !"[]() ".contains(*c)).collect();
+            if ["re", "fw", "fwd", "odp", "pd", "aw", "wg", "tr", "rv", "sv", "vs"].contains(&head.as_str()) {
+                t = t[colon + 1..].trim_start().to_string();
+            } else {
+                break;
+            }
+        }
+        return t.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    // the same for plain ASCII, without a copy per prefix (it runs for every message)
+    let mut t = s.trim();
+    while let Some(colon) = t.find(':').filter(|&i| i <= 10) {
+        let mut buf = [0u8; 10];
+        let mut n = 0usize;
+        for b in t[..colon].bytes() {
+            if !b.is_ascii_digit() && !matches!(b, b'[' | b']' | b'(' | b')' | b' ') {
+                buf[n] = b.to_ascii_lowercase();
+                n += 1;
+            }
+        }
+        if matches!(&buf[..n], b"re" | b"fw" | b"fwd" | b"odp" | b"pd" | b"aw" | b"wg" | b"tr" | b"rv" | b"sv" | b"vs") {
+            t = t[colon + 1..].trim_start();
         } else {
             break;
         }
     }
-    t.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(t.len());
+    for (i, w) in t.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.extend(w.bytes().map(|b| b.to_ascii_lowercase() as char));
+    }
+    out
 }
 
 /// How many newer messages of a conversation are shown below the open one (folded).

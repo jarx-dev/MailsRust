@@ -463,6 +463,23 @@ impl Store {
         self.next_id
     }
 
+    /// Empty placeholder mailbox used while the real database loads in the background.
+    pub fn empty() -> Self {
+        Self {
+            next_id: 0,
+            account: Account::default(),
+            messages: vec![],
+            events: vec![],
+            has_real_mail: true,
+            extra: vec![],
+            sync: None,
+            sent_sync: None,
+            trash_sync: None,
+            junk_sync: None,
+            copies_read: vec![],
+        }
+    }
+
     pub fn sample() -> Self {
         let now = Local::now().naive_local();
         let today = now.date();

@@ -60,7 +60,20 @@ fn build_identity() {
     println!("cargo:rustc-env=POCZTA_BUILT_AT={built_at}");
 }
 
-/// Turns assets/poczta.ico into a Windows resource and links it into the program.
+/// Minimal Windows application manifest opting into Segment Heap only (no DPI or OS settings,
+/// so winit's window sizing and hooks stay unchanged).
+const SEGMENT_HEAP_MANIFEST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+  <asmv3:application>
+    <asmv3:windowsSettings xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">
+      <heapType>SegmentHeap</heapType>
+    </asmv3:windowsSettings>
+  </asmv3:application>
+</assembly>
+"#;
+
+/// Turns assets/poczta.ico and the Segment Heap manifest into a Windows resource and links it
+/// into the program.
 fn embed_icon(manifest: &Path, out: &Path) -> Result<(), String> {
     let ico = std::fs::read(manifest.join("assets").join("poczta.ico")).map_err(|e| e.to_string())?;
     if ico.len() < 6 || ico[2] != 1 {
@@ -106,6 +119,8 @@ fn embed_icon(manifest: &Path, out: &Path) -> Result<(), String> {
         group.extend_from_slice(&((i + 1) as u16).to_le_bytes());
     }
     entry(&mut res, 14, 1, 0x1030, &group);
+    // RT_MANIFEST (24), resource id 1: enables Windows Segment Heap
+    entry(&mut res, 24, 1, 0x1030, SEGMENT_HEAP_MANIFEST);
     let res_path = out.join("poczta.res");
     std::fs::write(&res_path, &res).map_err(|e| e.to_string())?;
     // the Microsoft linker (also lld-link from cargo-xwin) takes the resource file as it is

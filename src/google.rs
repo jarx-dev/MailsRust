@@ -40,6 +40,8 @@ pub(crate) fn agent() -> Result<ureq::Agent, String> {
         .tls_connector(std::sync::Arc::new(tls))
         .timeout_connect(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(60))
+        // Google sends gzip only when the User-Agent says "gzip" too (API performance guides)
+        .user_agent("Poczta (gzip)")
         .build())
 }
 
@@ -131,7 +133,7 @@ fn calendar_list(token: &str) -> Result<Vec<Value>, String> {
     let mut all = Vec::new();
     let mut page = String::new();
     loop {
-        let v = get(token, &format!("{CAL}/users/me/calendarList?minAccessRole=reader{page}"), "kalendarz")?;
+        let v = get(token, &format!("{CAL}/users/me/calendarList?minAccessRole=reader&fields={}{page}", enc("nextPageToken,items(id,primary,selected)")), "kalendarz")?;
         all.extend(v["items"].as_array().cloned().unwrap_or_default());
         match v["nextPageToken"].as_str() {
             Some(t) => page = format!("&pageToken={}", enc(t)),
@@ -149,6 +151,7 @@ pub fn calendar_events(acc: &Account) -> Result<(Vec<Event>, std::collections::H
     let list = calendar_list(&token)?;
     let today = Local::now().date_naive();
     let (from, to) = (rfc3339((today - Duration::days(120)).and_time(NaiveTime::MIN)), rfc3339((today + Duration::days(400)).and_time(NaiveTime::MIN)));
+    let ev_fields = enc("nextPageToken,items(id,status,iCalUID,summary,location,start,end,recurringEventId,attendees(self,responseStatus))");
     let mut out = Vec::new();
     let mut uids = std::collections::HashSet::new();
     let cals: Vec<Value> = list.into_iter().filter(|c| c["selected"].as_bool().unwrap_or(c["primary"].as_bool().unwrap_or(false))).collect();
@@ -157,7 +160,7 @@ pub fn calendar_events(acc: &Account) -> Result<(Vec<Event>, std::collections::H
         let primary = c["primary"].as_bool().unwrap_or(false);
         let mut page: Option<String> = None;
         loop {
-            let mut url = format!("{CAL}/calendars/{}/events?singleEvents=true&orderBy=startTime&maxResults=2500&timeMin={}&timeMax={}", enc(cal_id), enc(&from), enc(&to));
+            let mut url = format!("{CAL}/calendars/{}/events?singleEvents=true&orderBy=startTime&maxResults=2500&timeMin={}&timeMax={}&fields={ev_fields}", enc(cal_id), enc(&from), enc(&to));
             if let Some(p) = &page {
                 url.push_str(&format!("&pageToken={}", enc(p)));
             }
@@ -420,7 +423,7 @@ pub fn rules(acc: &Account) -> Result<RuleBook, String> {
     let token = token(acc)?;
     let filters = get(&token, &format!("{GMAIL}/settings/filters"), "reguły")?;
     // filters name the person's own labels by id ("Label_12"), the list gives their names (without it, the ids)
-    let (labels, labels_error) = match get(&token, &format!("{GMAIL}/labels"), "reguły") {
+    let (labels, labels_error) = match get(&token, &format!("{GMAIL}/labels?fields={}", enc("labels(id,name,type)")), "reguły") {
         Ok(v) => (v, None),
         Err(e) => (Value::Null, Some(e)),
     };
@@ -786,9 +789,10 @@ fn apply_existing(token: &str, filter: &Value) -> Result<usize, String> {
     let (mut ids, mut page) = (Vec::<String>::new(), String::new());
     // shortcut: at most 100 pages (50 000 messages), a larger mailbox would need a progress bar;
     // past that the rest stays as it was and the person is told so
+    let msg_fields = enc("messages(id),nextPageToken");
     let mut more = false;
     for _ in 0..100 {
-        let v = get(token, &format!("{GMAIL}/messages?maxResults=500&q={q}{page}"), "reguły")?;
+        let v = get(token, &format!("{GMAIL}/messages?maxResults=500&fields={msg_fields}&q={q}{page}"), "reguły")?;
         ids.extend(v["messages"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)));
         match v["nextPageToken"].as_str() {
             Some(t) => {

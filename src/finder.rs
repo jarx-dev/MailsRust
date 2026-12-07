@@ -274,6 +274,7 @@ impl Finder {
                 let n = entries.len();
                 let idx = Arc::new(search::Index::build(entries, reader));
                 crate::diag::took("search index built", t, format!("{n} messages"));
+                crate::diag::give_back_memory();
                 let _ = tx.send((sig, idx));
                 ctx.request_repaint();
             });
