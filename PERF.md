@@ -67,7 +67,8 @@ działają tylko, gdy są widoczne. Ciągłego `request_repaint()` w spoczynku n
 
 `scripts/win-test.sh` (dostęp SSH opisany w Hindsight: „Dostęp SSH z NUC do laptopa Windows”):
 
-1. `scripts/win-test.sh build` — buduje exe i wysyła go na laptop.
+1. `WIN_TEST_PROFILE=release scripts/win-test.sh build` — buduje exe w profilu `release` i wysyła go na laptop
+   (domyślny profil `win-test` służy do szybkich testów iteracyjnych: `opt-level=1`, bez LTO między crate'ami, więc nie nadaje się do porównań rozmiaru i wydajności z tabelą wyżej).
 2. `scripts/win-test.sh fresh` — kopia prawdziwej skrzynki do testów (Poczta musi być zamknięta).
 3. `scripts/win-test.sh run 60000` — spoczynek; `run 40000 POCZTA_BENCH=1 POCZTA_PROFILE=1` — przeglądanie;
    `run 10000 POCZTA_START=menu` — scenariusz z zapisem do bazy. Wyniki w `~/mailrust-tests/<czas>/`
