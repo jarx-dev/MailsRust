@@ -83,9 +83,9 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 /// milliseconds. Keep it in step with the fields of `Message`.
 fn row_key(m: &Message) -> u64 {
     let mut h = Quick::default();
-    (m.id, m.folder, &m.from_name, &m.from_addr, &m.to, &m.cc, &m.subject, m.date, m.read, m.flagged).hash(&mut h);
+    (m.id, m.folder, m.account, &m.from_name, &m.from_addr, &m.to, &m.cc, &m.subject, m.date, m.read, m.flagged).hash(&mut h);
     (&m.attachments, m.sample, &m.html_path, &m.inline, &m.attachment_files, &m.labels, m.uid, &m.body_path, m.partial).hash(&mut h);
-    m.snippet.hash(&mut h);
+    (&m.snippet, m.ai, m.ai_editable, &m.auth).hash(&mut h);
     h.finish()
 }
 
