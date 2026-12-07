@@ -6,6 +6,8 @@
 # a CPU / memory trace.
 #
 #   scripts/win-test.sh build                 # build the EXE here and send it (with win-run.cmd, win-probe.ps1)
+#                                             # (uses WIN_TEST_PROFILE=win-test by default: fast incremental, no cross-crate LTO;
+#                                             #  pass WIN_TEST_PROFILE=release for release-binary size/perf runs)
 #   scripts/win-test.sh fresh                 # copy the real mailbox for the tests (Poczta closed!)
 #   scripts/win-test.sh run <ms> [VAR=value]  # one run, closed after <ms>; extra variables for the app
 #                                             # (POCZTA_ARGS=--minimized: arguments for the EXE)
@@ -46,16 +48,23 @@ ps() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$win" "powershell -NoProfile -
 case ${1:-} in
 build)
   cd "$repo"
-  nice -n 10 cargo xwin build --release --target "$target"
+  profile=${WIN_TEST_PROFILE:-win-test}
+  [[ $profile =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || { echo "nieprawidłowy profil Cargo: $profile" >&2; exit 1; }
+  case $profile in
+    dev|test) out_dir=debug ;;
+    release|bench) out_dir=release ;;
+    *) out_dir=$profile ;;
+  esac
+  nice -n 10 cargo xwin build --profile="$profile" --target "$target"
   ps "New-Item -ItemType Directory -Force '$wdir\\data' | Out-Null"
-  scp -q "target/$target/release/mailclient.exe" "$win:$wdir_scp/mailclient.exe"
+  scp -q "target/$target/$out_dir/mailclient.exe" "$win:$wdir_scp/mailclient.exe"
   # cmd needs CRLF line ends for its labels and blocks
   sed 's/\r*$/\r/' scripts/win-run.cmd > "/tmp/win-run.$$.cmd"
   scp -q "/tmp/win-run.$$.cmd" "$win:$wdir_scp/win-run.cmd" && rm -f "/tmp/win-run.$$.cmd"
   scp -q scripts/win-probe.ps1 "$win:$wdir_scp/win-probe.ps1"
   # conhost --headless: the task's console never shows on the owner's screen
   ssh -o BatchMode=yes "$win" "schtasks /create /tn PocztaTest /tr \"conhost.exe --headless cmd.exe /c $wdir\\win-run.cmd $wdir\" /sc once /st 23:59 /it /f" >/dev/null
-  echo "wysłano $(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty) i zadanie PocztaTest"
+  echo "wysłano $(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo -dirty) (profil $profile) i zadanie PocztaTest"
   ;;
 fresh)
   ps "if (Get-Process mailclient -ErrorAction SilentlyContinue) { throw 'Poczta działa: zamknij ją (Zakończ) przed kopiowaniem' }; Copy-Item \$env:LOCALAPPDATA\\Poczta\\mail.redb '$wdir\\data\\mail.redb' -Force; Remove-Item '$wdir\\data\\sync.log' -ErrorAction SilentlyContinue; 'skopiowano ' + [int]((Get-Item '$wdir\\data\\mail.redb').Length/1MB) + ' MB'"
