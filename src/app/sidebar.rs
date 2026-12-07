@@ -588,9 +588,12 @@ impl MailApp {
             }
         }
         // waiting for your reply (last 7 days): counted again only when something changed
+        // (`msg_sig`, not `struct_sig`: any change also lets go of messages that passed the 7 days,
+        // as the list does)
         let state = self.msg_sig ^ self.answered.0.rotate_left(17) ^ Local::now().date_naive().num_days_from_ce() as u64 ^ (self.prefs.no_reply_needed.len() as u64).rotate_left(40);
         if self.noreply_count.0 != state {
-            let n = self.store.messages.iter().filter(|m| self.waits_for_reply(m)).count();
+            let (week_ago, me, login) = self.reply_window();
+            let n = self.store.messages.iter().filter(|m| self.waits_for_reply_since(m, week_ago, &me, &login)).count();
             self.noreply_count = (state, n);
         }
         let waiting = self.noreply_count.1;
