@@ -1,6 +1,7 @@
 core:
   app:
     show_calendar: "Pokaż kalendarz"
+    save_failed: "Zapisywanie poczty na dysku nie powiodło się (%{e}). Zmiany od teraz nie są zapisywane: skopiuj pisany szkic i uruchom Pocztę ponownie"
   sync:
     already_open: "Poczta jest już otwarta w innym oknie — zamknij to okno"
     ai_draft: "AI przygotowało szkic — znajdziesz go w Szkicach"

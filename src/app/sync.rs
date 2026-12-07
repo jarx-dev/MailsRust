@@ -540,7 +540,7 @@ specjalista ds. Informatyki".into();
                     if from.is_empty() {
                         continue;
                     }
-                    if let Some(when) = replies.iter().filter(|(d, to)| *d > date && to.contains(from.as_str())).map(|(d, _)| **d).min() {
+                    if let Some(when) = replies.iter().filter(|(d, to)| *d > date && crate::phish::addressed_to(to, from)).map(|(d, _)| **d).min() {
                         answered.insert(*i, when);
                     }
                 }
@@ -562,6 +562,12 @@ specjalista ds. Informatyki".into();
 
     pub(super) fn account_for(&self, a: u32) -> crate::model::Account {
         self.account_ref(a).clone()
+    }
+
+    /// Whether the account in place `a` is still the one a background job was started for
+    /// (`id`: its `net::account_id` then). False once it was removed or its server changed.
+    pub(super) fn same_account(&self, a: u32, id: &str) -> bool {
+        a as usize <= self.store.extra.len() && net::account_id(self.account_ref(a)) == id
     }
 
     /// How far a folder of an account is synced.
@@ -662,10 +668,25 @@ specjalista ds. Informatyki".into();
         // waiting messages: their texts are read from disk before sending (not one already on its
         // way: sent again, it would reach the people twice)
         let waiting: Vec<u64> = self.store.messages.iter().filter(|m| m.folder == Folder::Outbox && !self.sending.contains(&m.id)).map(|m| m.id).collect();
+        // (a text that can't be read from disk now — e.g. after a failed write — waits in the
+        // outbox for the next try instead of going out empty)
+        let mut unreadable = std::collections::HashSet::new();
         for id in &waiting {
-            self.ensure_body(*id);
+            if !self.msg(*id).is_some_and(|m| m.on_disk) {
+                continue;
+            }
+            match self.db.as_mut().and_then(|d| d.text(*id)) {
+                Some(text) => {
+                    if let Some(m) = self.msg_mut(*id) {
+                        (m.body, m.on_disk) = (text, false);
+                    }
+                }
+                None => {
+                    unreadable.insert(*id);
+                }
+            }
         }
-        let outbox: Vec<Message> = waiting.iter().filter_map(|id| self.msg(*id).cloned()).collect();
+        let outbox: Vec<Message> = waiting.iter().filter(|id| !unreadable.contains(*id)).filter_map(|id| self.msg(*id).cloned()).collect();
         for m in outbox {
             self.busy += 1;
             self.sending.insert(m.id);
@@ -833,17 +854,20 @@ specjalista ds. Informatyki".into();
             let Some(state) = (*self.sync_slot(acct, Folder::Inbox)).filter(|s| s.uidvalidity == w.uidvalidity) else { continue };
             // counted as running, like every result `poll_net` takes
             self.busy += 1;
-            return Some(NetResult::Received(net::InboxSync {
-                acct,
-                folder: Folder::Inbox,
-                new: w.new,
-                flags: Default::default(),
-                labels: Default::default(),
-                window_from: Some(u32::MAX),
-                state,
-                full: false,
-                last: false,
-            }));
+            return Some(NetResult::Received {
+                account: net::account_id(self.account_ref(acct)),
+                sync: net::InboxSync {
+                    acct,
+                    folder: Folder::Inbox,
+                    new: w.new,
+                    flags: Default::default(),
+                    labels: Default::default(),
+                    window_from: Some(u32::MAX),
+                    state,
+                    full: false,
+                    last: false,
+                },
+            });
         }
     }
 
@@ -885,7 +909,7 @@ specjalista ds. Informatyki".into();
             self.touched = true;
             self.busy = self.busy.saturating_sub(1);
             match r {
-                NetResult::Received(sync) => {
+                NetResult::Received { sync, account } => {
                     // the inbox or the folder of sent mail
                     let f = sync.folder;
                     let acct = sync.acct;
@@ -907,6 +931,12 @@ specjalista ds. Informatyki".into();
                         }
                     }
                     let quiet = if last { std::mem::take(&mut self.quiet_sync) } else { self.quiet_sync };
+                    // an account removed (or changed) while it synced: its place may be another
+                    // account's now, so nothing of it is taken in (the next sync starts afresh)
+                    if !self.same_account(acct, &account) {
+                        crate::diag::log("sync step of an account removed or changed meanwhile: dropped");
+                        continue;
+                    }
                     if !self.store.has_real_mail {
                         self.store.messages.retain(|m| !m.sample);
                         self.store.has_real_mail = true;
@@ -1139,16 +1169,31 @@ specjalista ds. Informatyki".into();
                         }
                     }
                 }
-                NetResult::Copies { acct, found } => match found {
+                NetResult::Copies { acct, account, found } => match found {
+                    // (an account removed meanwhile: its place may be another account's now)
+                    _ if !self.same_account(acct, &account) => {}
                     Ok(found) => {
-                        let found: HashMap<(Folder, u32), String> = found.into_iter().map(|(f, uid, cc)| ((f, uid), cc)).collect();
+                        // (only folders still numbered as when they were read: after the server
+                        // renumbered one, its numbers name other messages)
+                        let mut validity: HashMap<Folder, u32> = HashMap::new();
+                        for f in [Folder::Inbox, Folder::Sent, Folder::Trash, Folder::Junk] {
+                            if let Some(s) = *self.sync_slot(acct, f) {
+                                validity.insert(f, s.uidvalidity);
+                            }
+                        }
+                        let all_read = found.iter().all(|(f, v, _, _)| validity.get(f) == Some(v));
+                        let found: HashMap<(Folder, u32), String> =
+                            found.into_iter().filter(|(f, v, _, _)| validity.get(f) == Some(v)).map(|(f, _, uid, cc)| ((f, uid), cc)).collect();
                         for m in self.store.messages.iter_mut().filter(|m| m.account == acct && m.cc.is_empty()) {
                             if let Some(cc) = m.uid.and_then(|uid| found.get(&(m.folder, uid))) {
                                 m.cc = cc.clone();
                             }
                         }
-                        let email = self.account_ref(acct).email.clone();
-                        self.store.copies_read.push(email);
+                        // (a folder renumbered meanwhile is asked for again at the next start)
+                        if all_read {
+                            let email = self.account_ref(acct).email.clone();
+                            self.store.copies_read.push(email);
+                        }
                         self.save_now = true;
                     }
                     // (asked again at the next start)
@@ -1385,7 +1430,7 @@ pub(super) fn autoresponder_replies(map: &HashMap<String, Vec<u64>>, info: &Topi
             let reply = ids
                 .iter()
                 .filter_map(|s| info.get(s).map(|x| (*s, x)))
-                .filter(|(s, x)| x.0 && !automatic.contains(s) && x.3.contains(from.as_str()))
+                .filter(|(s, x)| x.0 && !automatic.contains(s) && crate::phish::addressed_to(&x.3, from))
                 .map(|(s, x)| (s, (x.1 - *date).num_seconds()))
                 .filter(|(_, gap)| (-5 * 60..=30 * 60).contains(gap))
                 .min_by_key(|(_, gap)| (*gap < 0, gap.abs()));

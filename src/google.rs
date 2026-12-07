@@ -126,18 +126,32 @@ fn stable_id(cal: &str, ev: &str, day: NaiveDate) -> u64 {
     (1 << 60) | (h.finish() >> 4)
 }
 
+/// Every calendar the account can read (Google gives them 100 at a time).
+fn calendar_list(token: &str) -> Result<Vec<Value>, String> {
+    let mut all = Vec::new();
+    let mut page = String::new();
+    loop {
+        let v = get(token, &format!("{CAL}/users/me/calendarList?minAccessRole=reader{page}"), "kalendarz")?;
+        all.extend(v["items"].as_array().cloned().unwrap_or_default());
+        match v["nextPageToken"].as_str() {
+            Some(t) => page = format!("&pageToken={}", enc(t)),
+            None => return Ok(all),
+        }
+    }
+}
+
 /// The events of the calendars shown in Google Calendar, four months back to a year ahead, and
 /// the calendar-file ids of every meeting there (declined ones too: an invitation's own copy of
 /// such a meeting gives way to Google's). Events of the main calendar (not repeating) can be
 /// changed from the app.
 pub fn calendar_events(acc: &Account) -> Result<(Vec<Event>, std::collections::HashSet<String>), String> {
     let token = token(acc)?;
-    let list = get(&token, &format!("{CAL}/users/me/calendarList?minAccessRole=reader"), "kalendarz")?;
+    let list = calendar_list(&token)?;
     let today = Local::now().date_naive();
     let (from, to) = (rfc3339((today - Duration::days(120)).and_time(NaiveTime::MIN)), rfc3339((today + Duration::days(400)).and_time(NaiveTime::MIN)));
     let mut out = Vec::new();
     let mut uids = std::collections::HashSet::new();
-    let cals: Vec<Value> = list["items"].as_array().cloned().unwrap_or_default().into_iter().filter(|c| c["selected"].as_bool().unwrap_or(c["primary"].as_bool().unwrap_or(false))).collect();
+    let cals: Vec<Value> = list.into_iter().filter(|c| c["selected"].as_bool().unwrap_or(c["primary"].as_bool().unwrap_or(false))).collect();
     for (i, c) in cals.iter().enumerate() {
         let cal_id = c["id"].as_str().unwrap_or_default();
         let primary = c["primary"].as_bool().unwrap_or(false);
@@ -367,8 +381,8 @@ pub fn check(acc: &Account) -> (Result<String, String>, Result<String, String>) 
         Ok(t) => t,
         Err(e) => return (Err(e.clone()), Err(e)),
     };
-    let cal = get(&token, &format!("{CAL}/users/me/calendarList?minAccessRole=reader"), "kalendarz").map(|v| {
-        let n = v["items"].as_array().map(|a| a.len()).unwrap_or(0);
+    let cal = calendar_list(&token).map(|list| {
+        let n = list.len();
         t!("cal.google.calendar_ok", calendars = crate::i18n::plural("cal.gcal.calendars", n)).into_owned()
     });
     let people = contacts(&token).map(|(g, p)| t!("cal.gcal.contacts_ok", people = crate::i18n::plural("cal.gcal.people", p.len()), groups = crate::i18n::plural("cal.gcal.groups", g.len())).into_owned());
@@ -770,13 +784,21 @@ fn apply_existing(token: &str, filter: &Value) -> Result<usize, String> {
     }
     let q = enc(&query);
     let (mut ids, mut page) = (Vec::<String>::new(), String::new());
-    // shortcut: at most 100 pages (50 000 messages), a larger mailbox would need a progress bar
+    // shortcut: at most 100 pages (50 000 messages), a larger mailbox would need a progress bar;
+    // past that the rest stays as it was and the person is told so
+    let mut more = false;
     for _ in 0..100 {
         let v = get(token, &format!("{GMAIL}/messages?maxResults=500&q={q}{page}"), "reguły")?;
         ids.extend(v["messages"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(String::from)));
         match v["nextPageToken"].as_str() {
-            Some(t) => page = format!("&pageToken={}", enc(t)),
-            None => break,
+            Some(t) => {
+                page = format!("&pageToken={}", enc(t));
+                more = true;
+            }
+            None => {
+                more = false;
+                break;
+            }
         }
     }
     for chunk in ids.chunks(1000) {
@@ -788,6 +810,9 @@ fn apply_existing(token: &str, filter: &Value) -> Result<usize, String> {
             body["removeLabelIds"] = remove.clone();
         }
         send(token, "POST", &format!("{GMAIL}/messages/batchModify"), Some(body), "reguły")?;
+    }
+    if more {
+        return Err(t!("mail.rules.too_many", n = ids.len()).into_owned());
     }
     Ok(ids.len())
 }

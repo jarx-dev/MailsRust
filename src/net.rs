@@ -6,7 +6,9 @@ use chrono::{Local, TimeZone};
 use std::sync::mpsc::Sender;
 
 pub enum NetResult {
-    Received(InboxSync),
+    /// One step of a sync of the account `account` (its `account_id`; its place in the list,
+    /// `sync.acct`, may have changed meanwhile: an account removed moves the ones after it up).
+    Received { sync: InboxSync, account: String },
     Sent { id: u64 },
     Failed { what: String, error: String, id: Option<u64> },
     SignedIn(crate::oauth::LoginResult),
@@ -16,12 +18,19 @@ pub enum NetResult {
     /// The full version of a message that was stored with its header only (or why it couldn't be had):
     /// message `id` (number `uid` in `folder` of account `acct`), asked for by that id.
     Full { acct: u32, uid: u32, folder: Folder, id: u64, message: Result<Box<Message>, String> },
-    /// Copied people (DW) of an account's stored mail: (folder, uid, "a@x.pl, b@y.pl").
-    Copies { acct: u32, found: Result<Vec<(Folder, u32, String)>, String> },
+    /// Copied people (DW) of the stored mail of the account `account` (its `account_id`), by
+    /// folder with the folder's UIDVALIDITY when read: (folder, uidvalidity, uid, "a@x.pl, b@y.pl").
+    Copies { acct: u32, account: String, found: Result<Vec<(Folder, u32, u32, String)>, String> },
     /// Gmail's rules of the account `email` read again after `change`. `done`: how many messages
     /// already in the mailbox changed and why changing them failed (the change itself was made),
     /// or why the change failed.
     Rules { email: String, change: RuleChange, done: Result<(usize, Option<String>), String>, list: Result<crate::google::RuleBook, String> },
+}
+
+/// What tells a mail account apart in results that come back later: its address, login and
+/// server (two accounts may share an address).
+pub fn account_id(a: &Account) -> String {
+    format!("{}|{}|{}|{}", a.email, a.username, a.imap_host, a.imap_port)
 }
 
 /// What to change in Gmail's rules before reading them again.
@@ -452,17 +461,20 @@ pub fn receive(
                     None => {
                         crate::diag::log(format!("no {:?} folder on the server", f));
                         let state = SyncState { complete: true, ..st.unwrap_or_default() };
-                        let _ = tx.send(NetResult::Received(InboxSync {
-                            acct,
-                            folder: *f,
-                            new: vec![],
-                            flags: Default::default(),
-                            labels: Default::default(),
-                            window_from: None,
-                            state,
-                            full: false,
-                            last: !more,
-                        }));
+                        let _ = tx.send(NetResult::Received {
+                            account: account_id(&account),
+                            sync: InboxSync {
+                                acct,
+                                folder: *f,
+                                new: vec![],
+                                flags: Default::default(),
+                                labels: Default::default(),
+                                window_from: None,
+                                state,
+                                full: false,
+                                last: !more,
+                            },
+                        });
                         ctx.request_repaint();
                     }
                 }
@@ -1200,7 +1212,7 @@ fn fetch_inbox(
         if more_after {
             s.last = false;
         }
-        let _ = tx.send(NetResult::Received(s));
+        let _ = tx.send(NetResult::Received { sync: s, account: account_id(acc) });
         ctx.request_repaint();
     };
     let mut first = InboxSync {
@@ -1481,13 +1493,14 @@ pub fn fill_copies(account: Account, acct: u32, tx: Sender<NetResult>, ctx: efra
             for f in [Folder::Inbox, Folder::Sent, Folder::Trash, Folder::Junk] {
                 // (the special folders are known after the first sync, which runs before this)
                 let Some(name) = (if f == Folder::Inbox { Some("INBOX".into()) } else { special_mailbox(&account, f) }) else { continue };
-                session.examine(&name).map_err(|e| e.to_string())?;
+                let mbox = session.examine(&name).map_err(|e| e.to_string())?;
+                let validity = mbox.uid_validity.unwrap_or(0);
                 let fetches = session.uid_fetch("1:*", "(UID BODY.PEEK[HEADER.FIELDS (CC)])").map_err(|e| e.to_string())?;
                 for x in fetches.iter() {
                     let (Some(uid), Some(h)) = (x.uid, x.header()) else { continue };
                     let cc = mail_parser::MessageParser::default().parse(h).map(|m| addresses(m.cc())).unwrap_or_default();
                     if !cc.is_empty() {
-                        found.push((f, uid, cc));
+                        found.push((f, validity, uid, cc));
                     }
                 }
             }
@@ -1495,7 +1508,7 @@ pub fn fill_copies(account: Account, acct: u32, tx: Sender<NetResult>, ctx: efra
             Ok(found)
         });
         crate::diag::took("copied people (DW) read", t, format!("{}: {}", account.email, found.as_ref().map(|f| format!("{} messages with DW", f.len())).unwrap_or_else(|e| e.clone())));
-        let _ = tx.send(NetResult::Copies { acct, found });
+        let _ = tx.send(NetResult::Copies { acct, account: account_id(&account), found });
         ctx.request_repaint();
     });
 }

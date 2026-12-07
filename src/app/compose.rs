@@ -180,8 +180,13 @@ impl MailApp {
     /// Looks for the signature in sent mail (in the background) whenever new sent mail arrived.
     pub(super) fn check_signature(&mut self) {
         if let Some(rx) = &self.sig_rx {
-            if let Ok(found) = rx.try_recv() {
+            if let Ok((email, found)) = rx.try_recv() {
                 self.sig_rx = None;
+                // (looked for another address: the account changed meanwhile, so it is looked for again)
+                if self.store.account.email != email {
+                    self.sig_seen = 0;
+                    return;
+                }
                 let a = &mut self.store.account;
                 match found {
                     Some(f) if a.signature_auto => {
@@ -206,19 +211,21 @@ impl MailApp {
             return;
         }
         self.sig_seen = n;
-        let mut recent: Vec<(NaiveDateTime, u64)> = self.store.messages.iter().filter(|m| m.folder == Folder::Sent).map(|m| (m.date, m.id)).collect();
+        // the signature is the main account's: only its sent mail is looked at
+        let mut recent: Vec<(NaiveDateTime, u64)> = self.store.messages.iter().filter(|m| m.folder == Folder::Sent && m.account == 0).map(|m| (m.date, m.id)).collect();
         recent.sort_by(|a, b| b.0.cmp(&a.0));
         recent.truncate(40);
         for (_, id) in &recent {
             self.ensure_body(*id);
         }
         let sent: Vec<Message> = recent.iter().filter_map(|(_, id)| self.msg(*id).cloned()).collect();
+        let email = self.store.account.email.clone();
         let (tx, rx) = channel();
         self.sig_rx = Some(rx);
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let found = std::panic::catch_unwind(|| crate::signature::detect(&sent)).ok().flatten();
-            let _ = tx.send(found);
+            let _ = tx.send((email, found));
             ctx.request_repaint();
         });
     }
@@ -1464,6 +1471,8 @@ Wpisy są **gotowe** i *sprawdzone*:
                 m.cc = c.cc.clone();
                 m.subject = if c.subject.trim().is_empty() { t!("compose.no_subject").into_owned() } else { c.subject.clone() };
                 m.body = c.body.clone();
+                // (the text in memory is the one to save, also when the old one was never read)
+                m.on_disk = false;
                 m.body_path.clear();
                 m.date = Local::now().naive_local();
                 m.sample = false;

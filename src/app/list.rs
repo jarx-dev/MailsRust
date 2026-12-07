@@ -684,9 +684,10 @@ impl MailApp {
             return false;
         }
         // only what was written to you (you in "Do"), not copies or mail to a list or to others
+        // (whole addresses: "joann@x.pl" is not "ann@x.pl"; lowercased like `me`, also beyond ASCII)
         let to = m.to.to_lowercase();
         let login = acc.username.trim().to_lowercase();
-        let to_me = (!me.is_empty() && to.contains(&me)) || (login.contains('@') && to.contains(&login));
+        let to_me = (!me.is_empty() && crate::phish::addressed_to(&to, &me)) || (login.contains('@') && crate::phish::addressed_to(&to, &login));
         if !to_me {
             return false;
         }
