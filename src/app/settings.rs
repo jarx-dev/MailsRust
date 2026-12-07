@@ -843,6 +843,15 @@ impl MailApp {
                 for (x, _) in self.pending_ops.iter_mut().filter(|(x, _)| *x > acct) {
                     *x -= 1;
                 }
+                // open writing windows keep sending from their own account (one of the removed
+                // account goes from the main one, as an unknown account always did)
+                for c in self.composers.iter_mut() {
+                    if c.account == acct {
+                        c.account = 0;
+                    } else if c.account > acct {
+                        c.account -= 1;
+                    }
+                }
                 // (downloads on their way name accounts by their old places: their answers are
                 // dropped, see NetResult::Full, and opening a message asks again)
                 self.fetching_full.clear();

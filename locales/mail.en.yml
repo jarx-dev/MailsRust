@@ -230,6 +230,7 @@ mail:
     both_left: "could neither delete the old rule nor take back the new one — both are on the list, delete the one not needed (%{e})"
     unsure: "not known whether the old rule was deleted — check the list of rules (%{e})"
     saved_apply_failed: "Rule saved in Gmail, but applying it to the messages in the mailbox failed: %{e}"
+    too_many: "it was applied only to the newest %{n} matching messages, the older ones stay as they were"
   phish:
     title_danger: "Warning: this message may be a phishing attempt"
     title_suspicious: "This message looks suspicious"

@@ -1,6 +1,7 @@
 core:
   app:
     show_calendar: "Show calendar"
+    save_failed: "Saving the mail to disk failed (%{e}). Changes from now on are not saved: copy any draft you are writing and start Poczta again"
   sync:
     already_open: "Poczta is already open in another window — close this window"
     ai_draft: "AI prepared a draft — you'll find it in Drafts"

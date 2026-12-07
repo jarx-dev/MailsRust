@@ -147,7 +147,7 @@ pub fn run(args: &[String]) -> bool {
             );
             while let Ok(r) = rx.recv() {
                 match r {
-                    net::NetResult::Received(s) => {
+                    net::NetResult::Received { sync: s, .. } => {
                         let here = if s.folder == model::Folder::Sent { &sent_known } else { &known };
                         let fresh: Vec<&model::Message> = s.new.iter().filter(|m| m.uid.is_some_and(|u| !here.contains(&u))).collect();
                         println!(
