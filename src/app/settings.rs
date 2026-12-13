@@ -1,26 +1,179 @@
 use super::*;
 
-fn signature_editor(ui: &mut Ui, a: &mut crate::model::Account, edit: &mut Option<crate::signature::Editor>) -> bool {
+pub(super) struct SignaturePanel {
+    editable: bool,
+    html: String,
+    images: Vec<(String, String)>,
+    preparing: Option<Receiver<String>>,
+    web: Option<crate::compose_view::ComposeView>,
+    ready: bool,
+    last_frame: std::time::Instant,
+    waiting: std::time::Duration,
+    demo: Option<SignatureShot>,
+}
+
+// Egui screenshots do not include native child windows. Capture the demo
+// WebView once after it loads so --screenshot shows the same signature.
+#[derive(Default)]
+struct SignatureShot {
+    frames: u32,
+    png: Arc<Mutex<Option<Vec<u8>>>>,
+    texture: Option<egui::TextureHandle>,
+}
+
+impl SignaturePanel {
+    pub(super) fn hide(&mut self) {
+        if let Some(web) = &mut self.web { web.place(None); }
+    }
+
+    fn show(ui: &mut Ui, hwnd: Option<isize>, slot: &mut Option<Self>, html: &str, images: &[(String, String)], editable: bool) -> bool {
+        use crate::compose_view::{ComposeView, show_cids, signature_page};
+        let Some(hwnd) = hwnd else { ui.label("…"); ui.ctx().request_repaint_after(std::time::Duration::from_millis(160)); return true };
+        let fresh = slot.as_ref().is_none_or(|p| p.editable != editable || (!editable && (p.html != html || p.images != images)));
+        if fresh {
+            let (tx, rx) = channel();
+            let ctx = ui.ctx().clone();
+            let (body, files) = (html.to_owned(), images.to_vec());
+            std::thread::spawn(move || {
+                let page = signature_page(&show_cids(&body, &files), editable);
+                let file = crate::model::cache_put(page.as_bytes(), "html");
+                if std::path::Path::new(&file).is_file() { let _ = tx.send(file); }
+                drop(tx);
+                ctx.request_repaint();
+            });
+            let demo = (crate::unseen() && std::env::var("POCZTA_START").as_deref() == Ok("account-signature")).then(SignatureShot::default);
+            let (html, images) = if editable { Default::default() } else { (html.to_owned(), images.to_vec()) };
+            *slot = Some(Self { editable, html, images, preparing: Some(rx), web: None, ready: false, last_frame: std::time::Instant::now(), waiting: Default::default(), demo });
+        }
+        let panel = slot.as_mut().unwrap();
+        if !panel.ready {
+            panel.waiting += panel.last_frame.elapsed().min(std::time::Duration::from_millis(200));
+            panel.last_frame = std::time::Instant::now();
+        }
+        if let Some(rx) = &panel.preparing {
+            match rx.try_recv() {
+                Ok(file) => {
+                    panel.preparing = None;
+                    panel.waiting = Default::default();
+                    panel.web = ComposeView::from_file(hwnd, &file, ui.ctx().clone()).ok();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => panel.preparing = None,
+                Err(_) if panel.waiting.as_secs() >= 12 => panel.preparing = None,
+                Err(_) => {}
+            }
+        }
+        if panel.preparing.is_none() && panel.web.is_none() { return false }
+        let height = if editable { 320.0_f32 } else { 245.0_f32 };
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height.min((ui.clip_rect().height()-110.0).max(145.0))), Sense::hover());
+        if fresh && editable { response.scroll_to_me_animation(Some(Align::Center), egui::style::ScrollAnimation::none()); }
+        let visible = rect.intersect(ui.clip_rect());
+        if let Some(view) = &mut panel.web {
+            let front = ui.ctx().memory(|m| m.top_modal_layer() == Some(ui.layer_id()));
+            view.place((front && visible.width() > 20.0 && visible.height() > 20.0).then_some(visible));
+            for msg in view.messages() {
+                match msg {
+                    crate::compose_view::Msg::Html { .. } => panel.ready = true,
+                    crate::compose_view::Msg::Clicked => ui.ctx().memory_mut(|m| {
+                        if let Some(f) = m.focused() { m.surrender_focus(f); }
+                    }),
+                    _ => {}
+                }
+            }
+            if !panel.ready {
+                if panel.waiting.as_secs() >= 12 {
+                    panel.web = None;
+                    return false;
+                }
+                view.poll(false);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(160));
+                ui.put(rect, egui::Label::new("…"));
+                return true;
+            }
+            if let Some(demo) = &mut panel.demo {
+                demo.frames += 1;
+                if matches!(demo.frames, 10 | 50 | 100) { view.capture(demo.png.clone()); }
+                if let Some(bytes) = demo.png.lock().ok().and_then(|mut data| data.take()) {
+                    if let Ok(img) = image::load_from_memory(&bytes) {
+                        let img = img.to_rgba8();
+                        let px = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                        demo.texture = Some(ui.ctx().load_texture("signature-demo", px, egui::TextureOptions::LINEAR));
+                    }
+                }
+                if let Some(tex) = &demo.texture {
+                    ui.painter().image(tex.id(), visible, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                }
+            }
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            ui.put(rect, egui::Label::new("…"));
+        }
+        true
+    }
+}
+
+fn finish_signature(a: &mut crate::model::Account, edit: &mut Option<crate::signature::Editor>, panel: &mut Option<SignaturePanel>) -> bool {
+    let Some(e) = edit else { return false };
+    let Some((started, rx)) = &e.saving else { return false };
+    let result = match rx.try_recv() {
+        Ok(result) => result,
+        Err(std::sync::mpsc::TryRecvError::Empty) if started.elapsed().as_secs() < 80 => return false,
+        Err(_) => None,
+    };
+    e.saving = None;
+    if !e.email.eq_ignore_ascii_case(&a.email) { return false }
+    if let Some(found) = result {
+        found.apply(a);
+        a.signature_auto = false;
+        *edit = None;
+        *panel = None;
+        true
+    } else {
+        e.save_failed = true;
+        if let Some(view) = panel.as_ref().and_then(|p| p.web.as_ref()) { view.run_js("document.body.inert=false"); }
+        false
+    }
+}
+
+fn signature_editor(ui: &mut Ui, a: &mut crate::model::Account, edit: &mut Option<crate::signature::Editor>,
+                    panel: &mut Option<SignaturePanel>, hwnd: Option<isize>) -> bool {
     use crate::signature::{Editor, Found};
     ui.checkbox(&mut a.signature_on, t!("ui.settings.account.signature_on"));
     if crate::signature::present(a) && !crate::signature::usable(a) {
         ui.small(t!("ui.settings.account.signature_verify"));
     }
     let mut changed = false;
-    if edit.as_ref().is_some_and(|e| e.email != a.email) {
+    if edit.as_ref().is_some_and(|e| !e.email.eq_ignore_ascii_case(&a.email)) {
         *edit = None;
+        *panel = None;
     }
     if let Some(e) = edit {
-        ui.label(RichText::new(t!("ui.settings.account.signature_local")).small().color(MUTED()));
-        ui.add(egui::TextEdit::multiline(&mut e.text).desired_rows(4).desired_width(f32::INFINITY));
-        if let Some(result) = e.picking.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        let rich = SignaturePanel::show(ui, hwnd, panel, &e.html, &e.images, true);
+        let web = panel.as_ref().filter(|p| p.ready).and_then(|p| p.web.as_ref());
+        if rich {
+            ui.small(t!("ui.settings.account.signature_html"));
+        } else {
+            if e.images.len() > 1 { e.images.clear(); }
+            ui.small(t!("ui.settings.account.signature_local"));
+            ui.add(egui::TextEdit::multiline(&mut e.text).desired_rows(4).desired_width(f32::INFINITY));
+        }
+        if let Some(result) = e.picking.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            Err(_) => None,
+        }) {
             e.picking = None;
             e.failed = result.is_err();
-            if let Ok(Some(image)) = result { e.images = vec![image]; }
+            if let Ok(Some(image)) = result {
+                if let Some(view) = web {
+                    view.insert_image(&image.1, 96);
+                    e.images.push(image);
+                } else { e.images = vec![image]; }
+            }
         }
         let mut done = false;
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(e.picking.is_none(), egui::Button::new(t!("ui.settings.account.signature_photo"))).clicked() {
+            let ready = e.picking.is_none() && e.saving.is_none() && (!rich || web.is_some());
+            if ui.add_enabled(ready, egui::Button::new(t!("ui.settings.account.signature_photo"))).clicked() {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let ctx = ui.ctx().clone();
                 std::thread::spawn(move || {
@@ -34,26 +187,48 @@ fn signature_editor(ui: &mut Ui, a: &mut crate::model::Account, edit: &mut Optio
                 });
                 e.picking = Some(rx);
             }
-            if !e.images.is_empty() && ui.button(t!("ui.settings.account.signature_clear_photo")).clicked() {
+            if !rich && !e.images.is_empty() && ui.button(t!("ui.settings.account.signature_clear_photo")).clicked() {
                 e.images.clear();
             }
-            if ui.add_enabled(e.picking.is_none() && (!e.text.trim().is_empty() || !e.images.is_empty()), egui::Button::new(t!("ui.settings.account.signature_save"))).clicked() {
-                Found::local(std::mem::take(&mut e.text), std::mem::take(&mut e.images)).apply(a);
-                a.signature_auto = false;
-                changed = true;
-                done = true;
+            if ui.add_enabled(ready && (rich || !e.text.trim().is_empty() || !e.images.is_empty()), egui::Button::new(t!("ui.settings.account.signature_save"))).clicked() {
+                if let Some(view) = web {
+                    let (tx, rx) = channel();
+                    let images = e.images.clone();
+                    let ctx = ui.ctx().clone();
+                    let online = !crate::unseen() && std::env::var("POCZTA_OFFLINE").is_err();
+                    e.save_failed = !view.read_signature(move |html| {
+                        let (tx, images, ctx) = (tx.clone(), images.clone(), ctx.clone());
+                        std::thread::spawn(move || {
+                            let _ = tx.send(serde_json::from_str(&html).ok().and_then(|html| Found::edited(html, &images, online)));
+                            ctx.request_repaint();
+                        });
+                    });
+                    if !e.save_failed { e.saving = Some((std::time::Instant::now(), rx)); }
+                } else {
+                    Found::local(std::mem::take(&mut e.text), std::mem::take(&mut e.images)).apply(a);
+                    a.signature_auto = false;
+                    changed = true;
+                    done = true;
+                }
+            }
+            if let Some((started, _)) = &e.saving {
+                ui.label("…");
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs(80).saturating_sub(started.elapsed()));
             }
             done |= ui.button(t!("ui.settings.account.cancel")).clicked();
         });
         if e.failed { ui.colored_label(FLAG, t!("ui.settings.account.signature_invalid")); }
-        if done { *edit = None; }
+        if e.save_failed { ui.colored_label(FLAG, t!("ui.settings.account.signature_save_failed")); }
+        if done { *edit = None; *panel = None; }
     } else {
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(!a.email.trim().is_empty(), egui::Button::new(t!("ui.settings.account.signature_edit"))).clicked() {
                 *edit = Some(Editor::new(a));
+                *panel = None;
             }
             if crate::signature::present(a) && ui.small_button(t!("ui.settings.account.signature_remove")).clicked() {
                 Found::default().apply(a);
+                *panel = None;
                 a.signature_auto = false;
                 changed = true;
             }
@@ -72,6 +247,20 @@ fn signature_notice(ui: &mut Ui, notice: Option<&str>) {
 }
 
 impl MailApp {
+    pub(super) fn poll_signature_save(&mut self) {
+        if finish_signature(&mut self.store.account, &mut self.sig_edit, &mut self.sig_panel) {
+            self.save_now = true;
+            self.sig_rx = None;
+            self.sig_notice = None;
+        }
+        if let Some((_, a)) = &mut self.extra_edit {
+            if finish_signature(a, &mut self.extra_sig_edit, &mut self.extra_sig_panel) {
+                self.extra_sig_rx = None;
+                self.extra_sig_notice = None;
+            }
+        }
+    }
+
     /// "Copy link for AI": shares the email on this computer's Tailscale address and copies a
     /// short note with the link. Without Tailscale, the email's text is copied instead.
     pub(super) fn copy_for_ai(&mut self, id: u64) {
@@ -548,7 +737,7 @@ impl MailApp {
         ui.horizontal(|ui| {
             let label = if cal_ok && people_ok { t!("ui.settings.gcal.relogin") } else { t!("ui.settings.gcal.relogin_all") };
             let btn = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(ACCENT());
-            if ui.add_enabled(!self.signing_in, btn).clicked() {
+            if ui.add_enabled(!self.signing_in && self.sig_edit.is_none(), btn).clicked() {
                 self.signing_in = true;
                 self.sign_in_error = None;
                 net::google_sign_in(a.oauth_client_id.clone(), a.oauth_client_secret.clone(), self.tx.clone(), self.ctx.clone());
@@ -828,7 +1017,7 @@ impl MailApp {
             }
         }
         let title = if which.is_some() { t!("ui.settings.account.title") } else { t!("ui.settings.account.title_add") };
-        crate::theme::dialog(ctx, "extra-account", &title, 540.0, &mut open, |ui| {
+        crate::theme::dialog(ctx, "extra-account", &title, 660.0, &mut open, |ui| {
             ui.label(RichText::new(t!("ui.settings.account.extra_intro")).small().color(MUTED()));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -877,7 +1066,7 @@ impl MailApp {
             ui.label(RichText::new(t!("ui.settings.account.password_stored")).small().color(MUTED()));
             ui.separator();
             ui.label(RichText::new(t!("ui.settings.account.signature")).strong());
-            if signature_editor(ui, &mut a, &mut self.extra_sig_edit) && !a.signature_auto {
+            if signature_editor(ui, &mut a, &mut self.extra_sig_edit, &mut self.extra_sig_panel, self.main_hwnd) && !a.signature_auto {
                 self.extra_sig_rx = None;
                 self.extra_sig_notice = None;
             }
@@ -892,8 +1081,11 @@ impl MailApp {
                 if self.extra_sig_rx.is_some() { ui.spinner(); }
                 signature_notice(ui, self.extra_sig_notice);
                 if crate::signature::present(&a) {
-                    self.show_signature(ui, a.signature_html.clone(), a.signature_text.clone(), a.signature_images.clone());
-                }
+                    if a.signature_html.is_empty() || !SignaturePanel::show(ui, self.main_hwnd, &mut self.extra_sig_panel, &a.signature_html, &a.signature_images, false) {
+                        if a.signature_html.is_empty() { self.extra_sig_panel = None; }
+                        self.show_signature(ui, a.signature_html.clone(), a.signature_text.clone(), a.signature_images.clone());
+                    }
+                } else { self.extra_sig_panel = None; }
             }
             if composing { ui.small(t!("ui.settings.account.signature_busy")); }
             ui.add_space(8.0);
@@ -1021,7 +1213,7 @@ impl MailApp {
     fn rules_ui(&mut self, ui: &mut Ui) {
         if !crate::google::has_scope(&self.store.account, crate::google::SCOPE_RULES) {
             ui.label(RichText::new(t!("mail.rules.need_consent")).small().color(MUTED()));
-            if ui.add_enabled(!self.signing_in, egui::Button::new(t!("mail.rules.allow"))).clicked() {
+            if ui.add_enabled(!self.signing_in && self.sig_edit.is_none(), egui::Button::new(t!("mail.rules.allow"))).clicked() {
                 self.rules_sign_in();
             }
             return;
@@ -1248,7 +1440,7 @@ impl MailApp {
         let mut start_sign_in = false;
         let mut refresh_signature = false;
         // the window fits on the screen; what does not fit scrolls
-        crate::theme::dialog(ctx, "account", &t!("ui.settings.account.title"), 560.0, &mut open, |ui| {
+        crate::theme::dialog(ctx, "account", &t!("ui.settings.account.title"), 660.0, &mut open, |ui| {
                 let signing_in = self.signing_in;
                 let sign_in_error = self.sign_in_error.clone();
                 let show_setup = self.oauth_setup;
@@ -1312,7 +1504,7 @@ impl MailApp {
                                 .fill(BG())
                                 .stroke(Stroke::new(1.0, BORDER()))
                                 .min_size(Vec2::new(0.0, 30.0));
-                            if ui.add_enabled(!signing_in, btn).clicked() {
+                            if ui.add_enabled(!signing_in && self.sig_edit.is_none(), btn).clicked() {
                                 start_sign_in = true;
                             }
                             if signing_in {
@@ -1437,7 +1629,9 @@ impl MailApp {
                 if composing { ui.small(t!("ui.settings.account.signature_busy")); }
                 let was_editing = self.sig_edit.is_some();
                 let was_on = a.signature_on;
-                let changed = signature_editor(ui, a, &mut self.sig_edit);
+                let changed = ui.add_enabled_ui(!signing_in && !start_sign_in, |ui| {
+                    signature_editor(ui, a, &mut self.sig_edit, &mut self.sig_panel, self.main_hwnd)
+                }).inner;
                 self.save_now |= changed || was_on != a.signature_on;
                 if changed {
                     self.sig_rx = None;
@@ -1457,13 +1651,18 @@ impl MailApp {
                     if self.sig_rx.is_some() { ui.spinner(); }
                     else { signature_notice(ui, self.sig_notice); }
                     if crate::signature::present(a) {
-                        // The dialog already scrolls. Keep the entire signature in that scroll area.
-                        let preview = Frame::new().stroke(Stroke::new(1.0, BORDER())).corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::same(8)).show(ui, |ui| self.signature_preview(ui, 0));
+                        let preview = ui.scope(|ui| {
+                            let a = &self.store.account;
+                            if a.signature_html.is_empty() || !SignaturePanel::show(ui, self.main_hwnd, &mut self.sig_panel, &a.signature_html, &a.signature_images, false) {
+                                if a.signature_html.is_empty() { self.sig_panel = None; }
+                                self.signature_preview(ui, 0);
+                            }
+                        });
                         if (was_editing && changed) || (self.shot.is_some() && std::env::var("POCZTA_START").as_deref() == Ok("account-signature")) {
                             preview.response.scroll_to_me_animation(Some(Align::Center), egui::style::ScrollAnimation::none());
                         }
                     } else {
+                        self.sig_panel = None;
                         ui.label(t!("ui.settings.account.signature_none"));
                     }
                 }
@@ -1479,7 +1678,8 @@ impl MailApp {
                 ui.separator();
                 // the footer as in Windows dialogs: on the right, the main action first
                 ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(t!("ui.settings.account.close")).min_size(Vec2::new(0.0, 30.0))).clicked() {
+                    let saving = self.sig_edit.as_ref().is_some_and(|e| e.saving.is_some());
+                    if ui.add_enabled(!saving, egui::Button::new(t!("ui.settings.account.close")).min_size(Vec2::new(0.0, 30.0))).clicked() {
                         self.account_open = false;
                     }
                     if ui.add_enabled(self.sig_edit.is_none(), egui::Button::new(RichText::new(t!("ui.settings.account.save_check")).color(Color32::WHITE)).fill(ACCENT()).min_size(Vec2::new(0.0, 30.0))).clicked() {
@@ -1491,14 +1691,14 @@ impl MailApp {
             self.sig_rx = Some(self.signature_request(0, &self.store.account, true));
             self.sig_notice = None;
         }
-        if !open {
+        if !open && !self.sig_edit.as_ref().is_some_and(|e| e.saving.is_some()) {
             self.account_open = false;
             self.save_now = true;
         }
         if !self.account_open { self.sig_edit = None; }
         // While the one-time setup is shown, keep looking for Google's downloaded file.
         let now = ctx.input(|i| i.time);
-        if self.oauth_setup && self.store.account.oauth_client_id.trim().is_empty() && now - self.last_scan > 2.0 {
+        if self.sig_edit.is_none() && self.oauth_setup && self.store.account.oauth_client_id.trim().is_empty() && now - self.last_scan > 2.0 {
             self.last_scan = now;
             if self.find_google_client() {
                 self.oauth_setup = false;

@@ -145,7 +145,7 @@ fn web(url: &str, clicked: bool) -> bool {
 /// address (letters outside ASCII and spaces as %XX, another case of letters). A view goes to no
 /// other file: an email sending it to one (a saved attachment, by a link or a refresh) would
 /// leave the page that refuses its scripts.
-fn is_page(url: &str, path: &std::path::Path) -> bool {
+pub(crate) fn is_page(url: &str, path: &std::path::Path) -> bool {
     let Some(rest) = url.get(..5).filter(|s| s.eq_ignore_ascii_case("file:")).map(|_| &url[5..]) else { return false };
     let b = rest.split(['#', '?']).next().unwrap_or("").as_bytes();
     let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);

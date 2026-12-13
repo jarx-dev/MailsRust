@@ -442,6 +442,8 @@ pub struct MailApp {
     sig_notice: Option<&'static str>,
     sig_edit: Option<crate::signature::Editor>,
     extra_sig_edit: Option<crate::signature::Editor>,
+    sig_panel: Option<settings::SignaturePanel>,
+    extra_sig_panel: Option<settings::SignaturePanel>,
     /// formatted versions of conversation messages unfolded in place, by their file (the file
     /// name follows its content, so a draft saved again gets a new entry)
     card_html: HashMap<String, Arc<Vec<html::Block>>>,
@@ -514,6 +516,7 @@ pub struct MailApp {
     remind_events: usize,
     /// ending for good (not just closing the window)
     quitting: bool,
+    quit_after_signature: bool,
     /// closed into the tray: the window hidden, off the taskbar (Windows says "not minimized")
     hidden: bool,
     /// started into the tray (`--tray`): the window to be hidden after its first frame
@@ -750,6 +753,7 @@ impl MailApp {
             remind_next: 0.0,
             remind_events: 0,
             quitting: false,
+            quit_after_signature: false,
             hidden: false,
             start_hidden: false,
             shown_by_mail: false,
@@ -780,6 +784,8 @@ impl MailApp {
             sig_notice: None,
             sig_edit: None,
             extra_sig_edit: None,
+            sig_panel: None,
+            extra_sig_panel: None,
             card_html: HashMap::new(),
             sig_blocks: None,
             read_only: false,
@@ -932,8 +938,8 @@ specjalista ds. Informatyki
 tel.: 600-100-200".into();
             // laid out like a typical Gmail signature: round photo, name, small icons in the text
             app.store.account.signature_html = "<table style=\"width:600px;font-family:Arial,sans-serif;font-size:14px;color:rgb(51,51,51)\"><tbody><tr>\
-                <td style=\"width:140px;vertical-align:top;text-align:center\"><div style=\"width:130px;height:130px;overflow:hidden;border-radius:50%\"><img src=\"cid:photo\"></div></td>\
-                <td style=\"vertical-align:top;padding-left:10px\"><strong style=\"font-size:16px;color:rgb(0,91,170)\">Aleks <span style=\"color:rgb(198,40,40)\">Nowicki</span></strong><br>specjalista ds. Informatyki<br>Wsparcie IT<br><br>\
+                <td style=\"width:140px;vertical-align:top;text-align:center\"><div style=\"width:130px;height:130px;overflow:hidden;border-radius:50%;background-color:#315587\"><img src=\"cid:photo\"></div></td>\
+                <td style=\"vertical-align:top;border-left:2px solid #315587;padding-left:10px\"><strong style=\"font-size:16px;color:rgb(0,91,170)\">Aleks <span style=\"color:rgb(198,40,40)\">Nowicki</span></strong><br>specjalista ds. Informatyki<br>Wsparcie IT<br><br>\
                 <img src=\"cid:mail\" alt=\"email\" style=\"vertical-align: middle;\"> <a href=\"mailto:aleks@example.com\">aleks@example.com</a><br>\
                 <img src=\"cid:phone\" alt=\"phone\" style=\"vertical-align: middle;\"> 600-100-200<br><br>\
                 <a href=\"https://example.com\"><img src=\"cid:fb\" alt=\"Facebook\"> </a><a href=\"https://example.org\"><img src=\"cid:li\" alt=\"LinkedIn\"></a></td></tr>\
@@ -1341,6 +1347,12 @@ tel.: 600-100-200".into();
 
     /// Ends the app for good (from the tray icon or the menu).
     fn quit(&mut self) {
+        if self.sig_edit.as_ref().is_some_and(|e| e.saving.is_some()) {
+            self.quit_after_signature = true;
+            self.ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            return;
+        }
+        self.quit_after_signature = false;
         self.quitting = true;
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -1682,6 +1694,11 @@ impl eframe::App for MailApp {
         self.diag_ui(&ctx);
         self.side_settings_ui(&ctx);
         self.extra_account_ui(&ctx);
+        if !self.account_open { self.sig_panel = None; }
+        if self.extra_edit.is_none() { self.extra_sig_panel = None; }
+        if self.rules_open || self.rule_edit.is_some() || self.diag_open {
+            if let Some(panel) = &mut self.sig_panel { panel.hide(); }
+        }
         self.editor_ui(&ctx);
         window_edges(ui);
         self.toast(&ctx);
@@ -1758,6 +1775,15 @@ impl eframe::App for MailApp {
     /// saving, the regular check for new mail, the tray icon, and closing → minimizing.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_loading(frame);
+        self.poll_signature_save();
+        if self.quit_after_signature {
+            if self.sig_edit.as_ref().is_some_and(|e| e.save_failed) {
+                self.quit_after_signature = false;
+                self.show_window(ctx);
+            } else {
+                self.quit();
+            }
+        }
         {
             let _p = crate::prof::span("poll network");
             self.poll_net();
