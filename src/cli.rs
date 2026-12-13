@@ -606,7 +606,7 @@ koniec", rich::image_tag("a@x", 600), rich::image_tag("b@x", 320));
             Some(f) => println!("marked signature: text {:?}, picture kept: {}", f.text, f.images.len() == 1 && f.html.contains("cid:logo1@test")),
             None => println!("marked signature: not found"),
         }
-        // 2. no marks: the shared ending of the texts
+        // 2. repeated text without signature markup must not be imported
         let plain: Vec<model::Message> = (0..4)
             .map(|i| {
                 sent(
@@ -616,10 +616,7 @@ koniec", rich::image_tag("a@x", 600), rich::image_tag("b@x", 320));
                 )
             })
             .collect();
-        match signature::detect(&plain) {
-            Some(f) => println!("shared ending: {:?}", f.text),
-            None => println!("shared ending: not found"),
-        }
+        println!("unmarked text ignored: {}", signature::detect(&plain).is_none());
         // 3. a reply sent with the signature: text, formatted version and the picture
         let mut acc = model::Account::default();
         if let Some(f) = signature::detect(&gmail) {

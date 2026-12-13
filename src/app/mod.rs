@@ -434,10 +434,14 @@ pub struct MailApp {
     loading: Option<Loading>,
     /// only the newest messages are in `store` yet (the rest still being read); their texts
     preview: Option<crate::db::TextReader>,
-    /// looking for the signature in sent mail (background; with the address of the account it was
-    /// looked for), and how many sent messages were looked at
-    sig_rx: Option<Receiver<(String, Option<crate::signature::Found>)>>,
-    sig_seen: usize,
+    sig_rx: Option<Receiver<crate::signature::Refresh>>,
+    sig_seen: Option<(bool, usize)>,
+    extra_sig_rx: Option<Receiver<crate::signature::Refresh>>,
+    extra_sig_notice: Option<&'static str>,
+    sig_google_at: f64,
+    sig_notice: Option<&'static str>,
+    sig_edit: Option<crate::signature::Editor>,
+    extra_sig_edit: Option<crate::signature::Editor>,
     /// formatted versions of conversation messages unfolded in place, by their file (the file
     /// name follows its content, so a draft saved again gets a new entry)
     card_html: HashMap<String, Arc<Vec<html::Block>>>,
@@ -769,7 +773,13 @@ impl MailApp {
             loading,
             preview: None,
             sig_rx: None,
-            sig_seen: 0,
+            sig_seen: None,
+            extra_sig_rx: None,
+            extra_sig_notice: None,
+            sig_google_at: -1e9,
+            sig_notice: None,
+            sig_edit: None,
+            extra_sig_edit: None,
             card_html: HashMap::new(),
             sig_blocks: None,
             read_only: false,
@@ -915,6 +925,7 @@ To jest <span style=\"color:#c62828\">ważne</span> — proszę o <span style=\"
         if std::env::var("POCZTA_START").as_deref() == Ok("account-signature") {
             app.account_open = true;
             app.store.account.use_gmail();
+            app.store.account.signature_source = Some(Vec::new());
             app.store.account.signature_text = "Z poważaniem
 Aleks Nowicki
 specjalista ds. Informatyki
@@ -944,6 +955,9 @@ tel.: 600-100-200".into();
                 ("fb".into(), icon(24, [24, 119, 242, 255])),
                 ("li".into(), icon(24, [10, 102, 194, 255])),
             ];
+            if std::env::var("POCZTA_SIGNATURE_EDIT").is_ok() {
+                app.sig_edit = Some(crate::signature::Editor::new(&app.store.account));
+            }
         }
         if std::env::var("POCZTA_START").as_deref() == Ok("account-setup") {
             app.account_open = true;

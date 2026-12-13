@@ -79,7 +79,7 @@ Formatujesz w trakcie pisania, bez sięgania po pasek narzędzi.
 - **Markdown podczas pisania:** `**pogrubienie**`, `*kursywa*`, `` `kod` ``, listy i nagłówki od razu
   zamieniają się w formatowanie, a wiadomość wychodzi jako zwykły HTML.
 - **@wzmianki:** wpisz **@** i imię, żeby wybrać osobę z książki adresowej; trafia od razu do „Do”.
-- Obrazki w treści, a podpis pobierany z wiadomości, które już wysłałeś.
+- Obrazki w treści i osobny podpis dla każdego konta. Po zalogowaniu przez Google podpis synchronizuje się z Gmailem. Przy logowaniu hasłem możesz pobrać podpis oznaczony przez inny program pocztowy w ostatnich wysłanych wiadomościach. Możesz też ustawić własny tekst i zdjęcie.
 
 ### Zaproszenia, kalendarz i czat Google
 Twój dzień obok poczty, więc na zaproszenie odpowiadasz, wiedząc, z czym koliduje.
@@ -181,6 +181,7 @@ Poczta trafia do usługi AI tylko wtedy, gdy sam ją ustawisz i klikniesz funkcj
 - Twoja kopia poczty zostaje na Twoim komputerze: baza i folder cache w `%LOCALAPPDATA%\Poczta`. Hasła są szyfrowane kluczem Twojego konta Windows (DPAPI).
 - Poczta nie ma analityki ani śledzenia. Wszystko, z czym się łączy:
   - Twój serwer poczty oraz Google przy logowaniu, Gmailu, Kalendarzu, Kontaktach i Czacie;
+  - serwery ze zdjęciami w podpisie przy pobieraniu lub odświeżaniu podpisu, nawet bez otwierania wiadomości;
   - serwery, na których leżą obrazki i style w otwieranej wiadomości (Poczta otwiera najnowszą
     przy starcie), więc jak w większości programów pocztowych nadawca może poznać, że ją otwarto;
   - adresy, które sam dodasz: kalendarze iCal i link autorespondera;

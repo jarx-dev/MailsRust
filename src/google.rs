@@ -398,6 +398,23 @@ pub fn check(acc: &Account) -> (Result<String, String>, Result<String, String>) 
 pub const SCOPE_RULES: &str = "https://www.googleapis.com/auth/gmail.settings.basic";
 const GMAIL: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 
+/// A successful response without a signature means it was removed in Gmail.
+pub fn signature(acc: &Account) -> Option<String> {
+    let url = format!("{GMAIL}/settings/sendAs/{}?fields=sendAsEmail,signature", enc(acc.email.trim()));
+    let value = get(&token(acc).ok()?, &url, "podpis").ok()?;
+    signature_for(&value, acc.email.trim())
+}
+
+fn signature_for(value: &Value, email: &str) -> Option<String> {
+    if !value["sendAsEmail"].as_str()?.eq_ignore_ascii_case(email) {
+        return None;
+    }
+    match value.get("signature") {
+        None => Some(String::new()),
+        Some(v) => v.as_str().map(str::to_owned),
+    }
+}
+
 /// One Gmail filter, in words.
 pub struct Rule {
     pub id: String,
@@ -823,6 +840,17 @@ fn apply_existing(token: &str, filter: &Value) -> Result<usize, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn signature_matches_the_requested_sender() {
+        let mut response = serde_json::json!({"sendAsEmail":"a@example.org"});
+        assert_eq!(super::signature_for(&response, "a@example.org"), Some(String::new()));
+        response["signature"] = serde_json::json!("<b>Nowy</b>");
+        assert_eq!(super::signature_for(&response, "A@example.org").as_deref(), Some("<b>Nowy</b>"));
+        assert_eq!(super::signature_for(&response, "b@example.org"), None);
+        response["signature"] = serde_json::json!(42);
+        assert_eq!(super::signature_for(&response, "a@example.org"), None);
+    }
+
     #[test]
     fn events_are_sent_whole_day_or_with_hours() {
         use chrono::{NaiveDate, NaiveTime};

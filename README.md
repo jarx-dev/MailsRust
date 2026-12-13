@@ -80,7 +80,7 @@ Format as you type, without reaching for a toolbar.
 - **Markdown as you type:** `**bold**`, `*italic*`, `` `code` ``, lists and headings turn into
   formatting on the spot, and the message goes out as ordinary HTML.
 - **@mentions:** type **@** and a name to pick someone from your address book; they are added to "To".
-- Images in the text, and a signature picked up from the mail you have already sent.
+- Inline images and per-account signatures. Sign in with Google to sync your Gmail signature, import a signature marked by another mail app in recent sent mail with password sign-in, or set your own text and photo.
 
 ### Invitations, calendar and Google Chat
 Your day next to your mail, so you answer invitations knowing what clashes.
@@ -182,6 +182,7 @@ Mail goes to an AI service only when you set one up and click an AI feature, or 
 - Your copy of the mail stays on your PC: a database and a cache folder in `%LOCALAPPDATA%\Poczta`. Passwords are encrypted with your Windows account key (DPAPI).
 - No analytics and no tracking by Poczta. Everything Poczta connects to:
   - your mail server, and Google for sign-in, Gmail, Calendar, Contacts and Chat;
+  - the servers hosting signature pictures when Poczta imports or refreshes a signature, even without opening a message;
   - the servers that host pictures and styles inside a message you open (Poczta opens the newest one
     at start), so, as in most mail apps, a sender can tell it was opened;
   - addresses you add yourself: iCal calendars and an autoresponder link;
