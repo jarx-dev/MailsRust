@@ -41,8 +41,11 @@ impl Refresh {
 pub struct Editor {
     pub email: String,
     pub text: String,
+    pub html: String,
     pub images: Vec<(String, String)>,
     pub picking: Option<std::sync::mpsc::Receiver<PhotoChoice>>,
+    pub saving: Option<(std::time::Instant, std::sync::mpsc::Receiver<Option<Found>>)>,
+    pub save_failed: bool,
     pub failed: bool,
 }
 
@@ -54,9 +57,8 @@ impl Editor {
         };
         if present(a) {
             draft.text = a.signature_text.clone();
-            if a.signature_images.len() == 1 {
-                draft.images = a.signature_images.clone();
-            }
+            draft.html = if a.signature_html.is_empty() { text_to_html(&draft.text) } else { a.signature_html.clone() };
+            draft.images = a.signature_images.clone();
         }
         draft
     }
@@ -91,6 +93,28 @@ pub fn for_editor(a: &Account) -> Option<String> {
 }
 
 impl Found {
+    /// Keep the browser's layout. Only pictures already in this editor, pasted
+    /// image bytes and downloadable HTTPS images may become MIME parts.
+    pub fn edited(html: String, images: &[(String, String)], online: bool) -> Option<Self> {
+        use base64::Engine;
+        let mut f = Self::gmail(html);
+        let ok = f.embed_with(|url| {
+            if let Some(image) = images.iter().find(|(_, path)| crate::webview::is_page(url, std::path::Path::new(path))) {
+                return std::path::Path::new(&image.1).is_file().then(|| image.clone());
+            }
+            if url.get(..11).is_some_and(|s| s.eq_ignore_ascii_case("data:image/")) {
+                let (header, data) = url.split_once(',')?;
+                if !header.to_ascii_lowercase().ends_with(";base64") { return None }
+                let data: String = data.split_ascii_whitespace().collect();
+                if data.len() > 2_666_668 { return None }
+                let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+                return (bytes.len() <= 2_000_000).then(|| picture(&bytes)).flatten();
+            }
+            if online { download(url, true) } else { None }
+        });
+        (ok && (!f.text.trim().is_empty() || !f.images.is_empty())).then_some(f)
+    }
+
     pub fn apply(self, a: &mut Account) {
         a.signature_owner = a.email.trim().to_owned();
         a.signature_source = None;
@@ -601,6 +625,47 @@ mod tests {
         assert!(present(&a));
         a.signature_on = false;
         assert!(for_editor(&a).is_none());
+    }
+
+    #[test]
+    fn signature_html_editor_preserves_layout_and_embeds_only_used_photos() {
+        let photo = picture(include_bytes!("../assets/poczta.png")).unwrap();
+        let mut a = Account::default();
+        let html = format!(
+            r#"<table><tr><td><img style="border-radius:50%" src="cid:{}"></td><td style="border-left:2px solid blue"><a href="mailto:test@example.org"><b>Ada</b></a></td></tr></table>"#,
+            photo.0
+        );
+        Found { html, text: "Ada".into(), images: vec![photo.clone(), ("unused".into(), "unused.png".into())] }.apply(&mut a);
+        let e = Editor::new(&a);
+        assert_eq!(e.images.len(), 2);
+        let shown = crate::compose_view::show_cids(&e.html, &e.images);
+        let saved = Found::edited(shown.replace("Ada", "Anna"), &e.images, false).unwrap();
+        assert!(saved.html.contains("border-radius:50%") && saved.html.contains("border-left:2px solid blue"));
+        assert!(saved.html.contains("mailto:test@example.org") && saved.html.contains("<b>Anna</b>"));
+        assert!(!saved.html.contains("file:"));
+        assert_eq!(saved.text, "Anna");
+        assert_eq!(saved.images, vec![photo]);
+        assert!(Found::edited("<img src=\"file:///unknown.png\">".into(), &[], false).is_none());
+        assert!(Found::edited("<br>".into(), &[], false).is_none());
+    }
+
+    #[test]
+    fn signature_html_paste_data_image_and_preview() {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(include_bytes!("../assets/poczta.png"));
+        let html = format!(r#"<b>Anna</b><img src="data:image/png;base64,{data}">"#);
+        let f = Found::edited(html.clone(), &[], false).unwrap();
+        let wrapped = html.replace("data:image/png;base64,", "DATA:image/PNG;BASE64,\r\n ");
+        assert_eq!(Found::edited(wrapped, &[], false).unwrap().images, f.images);
+        assert!(f.html.contains("cid:") && !f.html.contains("data:image/"));
+        assert_eq!(f.images.len(), 1);
+        for edit in [false, true] {
+            let page = crate::compose_view::signature_page(&html, edit);
+            assert!(page.contains(&format!("editableSignature={edit}")));
+            if let Some(dir) = std::env::var_os("POCZTA_SIGNATURE_TEST_DIR") {
+                std::fs::write(std::path::Path::new(&dir).join(if edit { "edit.html" } else { "preview.html" }), page).unwrap();
+            }
+        }
     }
 
     #[test]

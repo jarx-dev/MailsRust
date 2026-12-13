@@ -199,23 +199,27 @@ fn pct_decode(raw: &str) -> Vec<u8> {
 impl ComposeView {
     /// Puts the editor into the message window `hwnd`, showing `page`.
     pub fn new(hwnd: isize, page: &str, ctx: egui::Context) -> Result<Self, String> {
-        match Self::new_in(hwnd, page, ctx.clone(), crate::webview::data_dir(false)) {
+        Self::from_file(hwnd, &crate::model::cache_put(page.as_bytes(), "html"), ctx)
+    }
+
+    pub fn from_file(hwnd: isize, file: &str, ctx: egui::Context) -> Result<Self, String> {
+        match Self::new_in(hwnd, file, ctx.clone(), crate::webview::data_dir(false)) {
             Err(e) if crate::webview::busy(&e) => {
                 crate::diag::log("writing field: browser folder in use by another copy of the app, using a second one");
-                Self::new_in(hwnd, page, ctx, crate::webview::data_dir(true))
+                Self::new_in(hwnd, file, ctx, crate::webview::data_dir(true))
             }
             other => other,
         }
     }
 
-    fn new_in(hwnd: isize, page: &str, ctx: egui::Context, dir: Option<std::path::PathBuf>) -> Result<Self, String> {
-        let file = crate::model::cache_put(page.as_bytes(), "html");
+    fn new_in(hwnd: isize, file: &str, ctx: egui::Context, dir: Option<std::path::PathBuf>) -> Result<Self, String> {
         let mut context = wry::WebContext::new(dir);
         let (tx, rx) = channel();
-        let start_url = file_url(&file);
+        let start_url = file_url(file);
         let (drop_tx, drop_ctx) = (tx.clone(), ctx.clone());
         let (nav_tx, nav_ctx) = (tx.clone(), ctx.clone());
-        let start = start_url.clone();
+        let start = std::path::PathBuf::from(file);
+        let started = AtomicBool::new(false);
         let view = wry::WebViewBuilder::new_with_web_context(&mut context)
             .with_url(start_url)
             // made shown but outside the window, and never hidden (WebView2 takes the keyboard
@@ -228,7 +232,10 @@ impl ComposeView {
             .with_background_color(if crate::theme::is_dark() { (0x1E, 0x1F, 0x22, 255) } else { (255, 255, 255, 255) })
             // the page never goes anywhere else; links open in the web browser
             .with_navigation_handler(move |url| {
-                if url == start || url.starts_with("about:") {
+                if crate::webview::is_page(&url, &start) {
+                    return !started.swap(true, Ordering::Relaxed);
+                }
+                if url.starts_with("about:") {
                     return true;
                 }
                 // a click inside the page (see its script): only a note, the page stays
@@ -429,6 +436,11 @@ impl ComposeView {
         }).is_ok()
     }
 
+    /// Ask for one snapshot on Save, even if the last keystroke hasn't been polled.
+    pub fn read_signature(&self, done: impl Fn(String) + Send + 'static) -> bool {
+        self.view.evaluate_script_with_callback("window.pzReadSignature?.()", done).is_ok()
+    }
+
     /// Puts formatted text in at the cursor.
     pub fn insert_html(&self, html: &str) {
         let js = format!("window.pzInsertHtml({})", serde_json::to_string(html).unwrap_or_default());
@@ -600,12 +612,20 @@ fn esc(s: &str) -> String {
 /// Only the page's own script runs (CSP with a nonce): a quoted or draft email keeps its
 /// `onerror=`, `javascript:` links and the like, and they must not touch the draft.
 pub fn page(content: &str) -> String {
+    editor_page(content, None)
+}
+
+pub fn signature_page(content: &str, editable: bool) -> String {
+    editor_page(content, Some(editable))
+}
+
+fn editor_page(content: &str, signature: Option<bool>) -> String {
     // one nonce per run: the same page then stays one file in the cache (`body_of` removes every
     // `<script` of the email, so knowing the nonce gives an email nothing to run)
     static NONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let nonce = NONCE.get_or_init(crate::share::new_token);
     format!(
-        r##"<!doctype html><html lang="pl"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="script-src 'nonce-{nonce}'; object-src 'none'; frame-src 'none'"><meta name="color-scheme" content="light">
+        r##"<!doctype html><html lang="pl"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="script-src 'nonce-{nonce}'; object-src 'none'; frame-src 'none'{images}"><meta name="color-scheme" content="light">
 <style>
 html,body{{margin:0;background:#fff;font-family:'Segoe UI',Arial,sans-serif;font-size:14px;color:#222;color-scheme:light}}
 #pz-bar{{position:sticky;top:0;z-index:30;display:flex;flex-wrap:wrap;align-items:center;gap:1px;padding:4px 6px;background:#fff;border-bottom:1px solid #e6e8eb;user-select:none;font-family:'Segoe UI',Arial,sans-serif}}
@@ -650,6 +670,7 @@ html,body{{margin:0;background:#fff;font-family:'Segoe UI',Arial,sans-serif;font
 #pz-handle{{position:absolute;display:none;z-index:26;width:12px;height:12px;background:#1e6fd9;border:2px solid #fff;border-radius:3px;cursor:nwse-resize;box-shadow:0 0 0 1px #1e6fd9}}
 #pz-at{{position:fixed;display:none;z-index:45;min-width:240px;max-width:min(420px,calc(100vw - 16px));background:#fff;border:1px solid #d9dce0;border-radius:8px;box-shadow:0 4px 14px rgba(0,0,0,.14);padding:4px;font-family:'Segoe UI',Arial,sans-serif;user-select:none;box-sizing:border-box;overflow-y:auto}}
 {dark}
+{signature_css}
 ::-webkit-scrollbar{{width:10px;height:10px}}::-webkit-scrollbar-thumb{{background:#cfd3d8;border-radius:5px;border:2px solid #fff}}::-webkit-scrollbar-thumb:hover{{background:#aeb4bb}}::-webkit-scrollbar-button{{display:none}}
 </style></head><body>
 <div id="pz-bar">
@@ -687,7 +708,7 @@ window.pzWant=function(){{pzPtr=Date.now();}};
 window.addEventListener('focus',function(){{var at=Date.now();setTimeout(function(){{if(Math.abs(pzPtr-at)>800&&document.hasFocus()){{try{{location.href='pzfocus://away'}}catch(e){{}}}}}},250);}});
 (function(){{
 const ed=document.getElementById('pz-ed'),bar=document.getElementById('pz-bar'),box=document.getElementById('pz-img'),handle=document.getElementById('pz-handle'),cols=document.getElementById('pz-colors');
-const MAXW={maxw};
+const MAXW={maxw},signatureMode={signature_mode};
 try{{document.execCommand('styleWithCSS',false,true);document.execCommand('defaultParagraphSeparator',false,'div');}}catch(e){{}}
 let Q=[];
 function post(o){{if(o.t==='html')Q=Q.filter(x=>x.t!=='html');Q.push(o);}}
@@ -706,7 +727,7 @@ function signatureContent(){{
 }}
 ed.querySelectorAll('.pz-sig,.pz-quote,blockquote').forEach(x=>x.setAttribute('spellcheck','false'));
 let automaticSig=signatureContent();
-function sync(){{let h=ed.innerHTML;if(ownNodes().some(x=>x.textContent.includes(ZW))){{const d=ownHtml(),o=d.innerHTML;
+function sync(){{if(signatureMode)return;let h=ed.innerHTML;if(ownNodes().some(x=>x.textContent.includes(ZW))){{const d=ownHtml(),o=d.innerHTML;
  if(h.startsWith(o)){{const w=document.createTreeWalker(d,NodeFilter.SHOW_TEXT);for(let x;(x=w.nextNode());)x.data=noZw(x.data);h=d.innerHTML+h.slice(o.length);}}}}
  post({{t:'html',html:h,text:noZw(ed.innerText),signatureEdited:signatureContent()!==automaticSig}});}}
 window.pzSignature=html=>{{
@@ -775,6 +796,7 @@ function shortUrl(u){{try{{const x=new URL(u);let p=x.pathname.replace(/\/$/,'')
 window.pzTitle=function(n,t){{const a=ed.querySelector('a[data-pz-t="'+n+'"]');if(!a)return;a.removeAttribute('data-pz-t');
  if(t&&a.textContent===shortUrl(a.getAttribute('href')))a.textContent=t;sync();}};
 ed.addEventListener('paste',e=>{{
+ if(signatureMode)return;
  // (pasting anything closes the list of people after „@”)
  if(atQ!==null)atClose();
  const cd=e.clipboardData;if(!cd)return;saveSel();
@@ -813,7 +835,7 @@ function place(){{
  document.getElementById('pz-w').textContent=Math.round(r.width)+' px';
 }}
 window.addEventListener('scroll',place);window.addEventListener('resize',place);
-function setW(w){{if(!sel)return;w=Math.max(40,Math.round(w));sel.setAttribute('width',w);sel.removeAttribute('height');sel.style.width=w+'px';sel.style.height='auto';place();sync();}}
+function setW(w){{if(!sel)return;w=Math.max(1,Math.round(w));sel.setAttribute('width',w);sel.removeAttribute('height');sel.style.width=w+'px';sel.style.height='auto';place();sync();}}
 box.addEventListener('mousedown',e=>e.preventDefault());
 box.addEventListener('click',e=>{{
  const b=e.target.closest('button');if(!b||!sel)return;const w=sel.getBoundingClientRect().width;
@@ -862,7 +884,7 @@ let atQ=null,atR=null,atL=[],atLQ=null,atI=0,atOff=null,atPaste=false;
 // (the person chosen in the list, said to a screen reader)
 const atLive=document.createElement('div');atLive.setAttribute('aria-live','polite');atLive.style.cssText='position:fixed;left:-10000px;top:0;width:1px;height:1px;overflow:hidden';document.body.appendChild(atLive);
 // the „@…” just before the cursor (not inside a word, a link, the signature or the quoted mail)
-function atFind(){{const s=getSelection();if(!s.rangeCount||!s.isCollapsed)return null;const n=s.anchorNode;
+function atFind(){{if(signatureMode)return null;const s=getSelection();if(!s.rangeCount||!s.isCollapsed)return null;const n=s.anchorNode;
  if(!n||n.nodeType!==3||!ed.contains(n)||n.parentNode.closest('a,.pz-sig,.pz-quote'))return null;
  const m=/(^|[\s(])@([^\s@<>,;]{{0,40}})$/.exec(n.data.slice(0,s.anchorOffset));if(!m)return null;
  // (not with the cursor inside the word after „@”: what follows it would be left over; a full stop
@@ -977,10 +999,23 @@ ed.addEventListener('input',e=>{{if(e.inputType!=='historyUndo')return;const s=g
 ed.addEventListener('keydown',e=>{{if(e.ctrlKey||e.altKey||e.metaKey)return;const s=getSelection(),n=s.anchorNode,o=s.anchorOffset;if(!s.isCollapsed||!zws.has(n))return;
  if(e.key==='Backspace'&&o>0&&n.data[o-1]===ZW)s.collapse(n,o-1);else if(e.key==='Delete'&&n.data[o]===ZW)s.collapse(n,o+1);}});
 window.addEventListener('scroll',()=>{{if(at.style.display==='block')atDraw();}});window.addEventListener('resize',()=>{{if(at.style.display==='block')atDraw();}});
-window.addEventListener('load',()=>{{sync();const r=document.createRange();r.setStart(ed,0);r.collapse(true);saved=r;}});
+{signature_js}
+window.addEventListener('load',()=>{{sync();if(saved)return;const r=document.createRange();r.setStart(ed,0);r.collapse(true);saved=r;}});
 }})();
 </script></body></html>"##,
-        content = content,
+        content = if signature.is_some() { "" } else { content },
+        signature_mode = signature.is_some(),
+        images = if signature.is_some() && (crate::unseen() || std::env::var_os("POCZTA_OFFLINE").is_some()) { "; img-src file: data:" } else { "" },
+        signature_css = match signature {
+            Some(false) => "#pz-bar,#pz-img,#pz-handle,#pz-a{display:none!important} #pz-ed[contenteditable=false]{padding:8px;min-height:0;opacity:1;cursor:auto;pointer-events:none}",
+            Some(true) => "#pz-ai,#pz-undo,#pz-bar .hint,#pz-a [data-a=cc]{display:none!important} #pz-ed{padding:10px;min-height:calc(100vh - 40px)}",
+            None => "",
+        },
+        signature_js = signature.map(|editable| {
+            let initial = serde_json::json!(content).to_string().replace('<', "\\u003c");
+            let error = serde_json::json!(t!("ui.settings.account.signature_paste_photo").to_string());
+            format!("const initialSignature={initial},editableSignature={editable},photoError={error};\n{}", include_str!("signature_editor.js"))
+        }).unwrap_or_default(),
         nonce = nonce,
         // the texts of the page (made when the window opens: a language switch reaches new windows)
         t_bold = t!("compose.view.bold"),
@@ -1018,7 +1053,7 @@ window.addEventListener('load',()=>{{sync();const r=document.createRange();r.set
         t_link_edit = t!("compose.page.link_edit"),
         t_link_remove = t!("compose.page.link_remove"),
         maxw = crate::rich::DEFAULT_WIDTH,
-        aimenu = {
+        aimenu = if signature.is_some() { String::new() } else {
             let last = crate::ai::load().style;
             crate::ai::STYLES
                 .iter()
@@ -1029,7 +1064,7 @@ window.addEventListener('load',()=>{{sync();const r=document.createRange();r.set
                 .collect::<String>()
         },
         // dark theme: the page's colours turned around, pictures and the colour swatches back
-        dark = if crate::theme::is_dark() { "html{{background:#e1e0dd!important;filter:invert(1) hue-rotate(180deg)}}img,video,picture,canvas,svg image,[style*=background-image],[background]{{filter:invert(1) hue-rotate(180deg)}}#pz-colors span{{filter:invert(1) hue-rotate(180deg)}}" } else { "" }
+        dark = if signature.is_none() && crate::theme::is_dark() { "html{{background:#e1e0dd!important;filter:invert(1) hue-rotate(180deg)}}img,video,picture,canvas,svg image,[style*=background-image],[background]{{filter:invert(1) hue-rotate(180deg)}}#pz-colors span{{filter:invert(1) hue-rotate(180deg)}}" } else { "" }
     )
 }
 

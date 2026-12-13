@@ -226,6 +226,9 @@ impl MailApp {
             return (key, state);
         }
         if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("//") {
+            if crate::unseen() || std::env::var_os("POCZTA_OFFLINE").is_some() {
+                return (src.to_owned(), ImgState::Failed);
+            }
             let url = if lower.starts_with("//") { format!("https:{src}") } else { src.to_string() };
             if !self.images.contains_key(&url) {
                 self.images.insert(url.clone(), ImgState::Loading);
