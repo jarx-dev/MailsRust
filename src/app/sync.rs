@@ -22,7 +22,7 @@ impl MailApp {
         let quiet = self.hidden || minimized || behind || self.clock() - self.last_input > 600.0;
         let working = !self.composers.is_empty() || self.busy > 0 || self.ops_running || self.receiving || !self.pending_ops.is_empty() || self.quitting || self.signing_in || self.book_rx.is_some() || self.chat_holds_text() || self.rules_busy || self.files_pending > 0;
         // forms hold their text only in memory; reading windows get input the main window doesn't see
-        let open = self.editor.is_some() || self.book_edit.is_some() || self.extra_edit.is_some() || self.rule_edit.is_some() || !self.readers.is_empty() || !self.previews.is_empty();
+        let open = self.editor.is_some() || self.sig_edit.is_some() || self.book_edit.is_some() || self.extra_edit.is_some() || self.rule_edit.is_some() || !self.readers.is_empty() || !self.previews.is_empty();
         if !quiet || working || open {
             ctx.request_repaint_after(std::time::Duration::from_secs(30));
             return;
@@ -163,6 +163,7 @@ impl MailApp {
 specjalista ds. Informatyki".into();
             a.signature_html = "<table style=\"font-family:Arial,sans-serif;font-size:14px\"><tr><td style=\"width:90px;vertical-align:top\"><img src=\"cid:photo\" width=\"72\" style=\"border-radius:50%\"></td><td style=\"vertical-align:top\"><strong style=\"font-size:16px;color:rgb(0,91,170)\">Aleks <span style=\"color:rgb(198,40,40)\">Nowicki</span></strong><br>specjalista ds. Informatyki<br><span style=\"color:#777\">tel. 600-100-200</span></td></tr></table>".into();
             a.signature_images = vec![("photo".into(), photo)];
+            a.signature_auto = false;
             if let Some(id) = self.selected {
                 self.actions.push(Action::Reply(id, false));
             }
@@ -708,6 +709,9 @@ specjalista ds. Informatyki".into();
     }
 
     pub(super) fn send_receive(&mut self) {
+        if crate::google::ready(&self.store.account) && (!self.quiet_sync || self.clock() - self.sig_google_at >= 600.0) {
+            self.sig_seen = None;
+        }
         if !self.quiet_sync {
             self.gcal_last = -1e9;
         }
@@ -1298,9 +1302,13 @@ specjalista ds. Informatyki".into();
                     self.set_status(s);
                 }
                 NetResult::SignedIn(r) => {
+                    self.sig_rx = None;
+                    self.sig_seen = None;
+                    self.sig_notice = None;
                     self.save_now = true;
                     self.signing_in = false;
                     let a = &mut self.store.account;
+                    crate::signature::bind(a);
                     let demo_name = a.takes_google_name();
                     a.oauth_refresh_token = r.refresh_token;
                     a.oauth_scopes = r.scopes;
@@ -1315,6 +1323,10 @@ specjalista ds. Informatyki".into();
                     self.book_said = None;
                     self.gcal_said = None;
                     if !r.email.is_empty() {
+                        if !a.email.eq_ignore_ascii_case(&r.email) || (!a.signature_owner.is_empty() && !a.signature_owner.eq_ignore_ascii_case(&r.email)) {
+                            a.signature_auto = true;
+                            self.sig_edit = None;
+                        }
                         a.email = r.email.clone();
                         a.username = r.email;
                     }

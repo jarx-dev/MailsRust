@@ -236,10 +236,13 @@ fn sample_newsletter_html(pl: bool) -> String {
 
 /// Folder for formatted emails and their pictures: %LOCALAPPDATA%\Poczta\cache
 pub fn cache_dir() -> std::path::PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
-        .or_else(|_| std::env::var("APPDATA"))
-        .unwrap_or_else(|_| ".".into());
-    let dir = std::path::Path::new(&base).join("Poczta").join("cache");
+    #[cfg(test)]
+    let dir = std::env::temp_dir().join(format!("poczta-tests-{}", std::process::id())).join("cache");
+    #[cfg(not(test))]
+    let dir = {
+        let base = std::env::var("LOCALAPPDATA").or_else(|_| std::env::var("APPDATA")).unwrap_or_else(|_| ".".into());
+        std::path::Path::new(&base).join("Poczta").join("cache")
+    };
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -332,9 +335,15 @@ pub struct Account {
     /// The Google account's id (the chat tells the person's own messages by it).
     #[serde(default)]
     pub google_sub: String,
-    /// The person's signature (formatted and as text), found in their sent mail.
+    /// The account's signature (formatted and as text).
     #[serde(default)]
     pub signature_html: String,
+    /// Bind local signatures to the address even while account settings are being edited.
+    #[serde(default)]
+    pub signature_owner: String,
+    /// Remote image URL hashes mapped to cached content IDs, or None for a failed fetch.
+    #[serde(default)]
+    pub signature_source: Option<crate::signature::Sources>,
     #[serde(default)]
     pub signature_text: String,
     /// pictures inside the signature: (content id, cached file)
@@ -343,7 +352,7 @@ pub struct Account {
     /// Add the signature to new messages and replies.
     #[serde(default = "yes")]
     pub signature_on: bool,
-    /// Keep taking the signature from sent mail (off once the person removed it).
+    /// Sync from Gmail settings or sent mail until the user edits or removes it.
     #[serde(default = "yes")]
     pub signature_auto: bool,
     /// The display name is the demo one nobody chose; a Google sign-in replaces it. Off once the
@@ -377,6 +386,8 @@ impl Default for Account {
             google_hd: None,
             google_sub: String::new(),
             signature_html: String::new(),
+            signature_owner: String::new(),
+            signature_source: None,
             signature_text: String::new(),
             signature_images: vec![],
             signature_on: true,

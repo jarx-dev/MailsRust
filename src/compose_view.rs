@@ -16,8 +16,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 pub enum Msg {
+    SignatureReplaced(bool),
     /// the content now: formatted and as plain text
-    Html { html: String, text: String },
+    Html { html: String, text: String, signature_edited: bool },
     /// a picture pasted or dropped (data: address)
     Img { data: String },
     /// text in Markdown pasted, to be turned into formatting
@@ -51,10 +52,11 @@ pub fn is_picture(path: &str) -> bool {
 
 /// The Windows window for choosing files to attach (several at once). Empty when cancelled.
 #[cfg(windows)]
-pub fn pick_files(owner: Option<isize>) -> Vec<String> {
+pub fn pick_files(owner: Option<isize>, photo: bool) -> Vec<String> {
     use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW};
     let mut buf = vec![0u16; 65536];
-    let title: Vec<u16> = t!("compose.view.attach_files").encode_utf16().chain(Some(0)).collect();
+    let title = if photo { t!("ui.settings.account.signature_photo") } else { t!("compose.view.attach_files") };
+    let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
     let filter: Vec<u16> = format!("{}\0*.*\0\0", t!("compose.view.all_files")).encode_utf16().collect();
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -63,7 +65,8 @@ pub fn pick_files(owner: Option<isize>) -> Vec<String> {
     ofn.lpstrFile = buf.as_mut_ptr();
     ofn.nMaxFile = buf.len() as u32;
     ofn.lpstrTitle = title.as_ptr();
-    ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if !photo { ofn.Flags |= OFN_ALLOWMULTISELECT; }
     if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
         return vec![];
     }
@@ -77,7 +80,7 @@ pub fn pick_files(owner: Option<isize>) -> Vec<String> {
 }
 
 #[cfg(not(windows))]
-pub fn pick_files(_: Option<isize>) -> Vec<String> {
+pub fn pick_files(_: Option<isize>, _: bool) -> Vec<String> {
     vec![]
 }
 
@@ -301,7 +304,7 @@ impl ComposeView {
             for v in list {
                 let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
                 let msg = match v["t"].as_str() {
-                    Some("html") => Msg::Html { html: s("html"), text: s("text") },
+                    Some("html") => Msg::Html { html: s("html"), text: s("text"), signature_edited: v["signatureEdited"].as_bool().unwrap_or(false) },
                     Some("img") => Msg::Img { data: s("data") },
                     Some("md") => Msg::Md { text: s("text") },
                     Some("ai") => Msg::Ai { style: s("style"), html: s("html") },
@@ -417,6 +420,15 @@ impl ComposeView {
         });
     }
 
+    pub fn replace_signature(&self, html: Option<String>) -> bool {
+        let js = format!("window.pzSignature({})", serde_json::json!(html));
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.view.evaluate_script_with_callback(&js, move |answer| {
+            let _ = tx.send(Msg::SignatureReplaced(answer == "true"));
+            ctx.request_repaint();
+        }).is_ok()
+    }
+
     /// Puts formatted text in at the cursor.
     pub fn insert_html(&self, html: &str) {
         let js = format!("window.pzInsertHtml({})", serde_json::to_string(html).unwrap_or_default());
@@ -508,13 +520,14 @@ pub fn to_email(html: &str) -> (String, Vec<(String, String)>) {
         };
         match replaced {
             Some(cid) => push(&mut out, &format!("cid:{cid}"), &mut lt, &mut gt),
+            None if in_img && url.starts_with("file:") => {}
             None => push(&mut out, url, &mut lt, &mut gt),
         }
         rest = &after[end..];
     }
     out.push_str(rest);
     let out = out.replace(" pz-sel", "").replace("class=\"pz-sel\"", "");
-    (format!("<div style=\"font-family:'Segoe UI',Arial,sans-serif;font-size:14px;color:#222\">{out}</div>"), inline)
+    (format!("<div class=\"pz-message\" style=\"font-family:'Segoe UI',Arial,sans-serif;font-size:14px;color:#222\">{out}</div>"), inline)
 }
 
 /// A file in the app's cache, where every picture of the editor, a signature and received mail
@@ -528,14 +541,22 @@ fn in_cache(path: &str) -> bool {
 
 /// Pictures of another message shown from their files (cid: → file://), for quoting it.
 pub fn show_cids(html: &str, inline: &[(String, String)]) -> String {
-    let mut h = html.to_string();
-    for (cid, file) in inline {
-        let url = file_url(file);
-        for p in ["cid:", "CID:", "Cid:"] {
-            h = h.replace(&format!("{p}{cid}"), &url);
+    if inline.is_empty() { return html.to_owned() }
+    // Only actual image sources may become file URLs, never quoted prose or links.
+    let mut doc = scraper::Html::parse_fragment(html);
+    let mut changed = false;
+    for node in doc.tree.values_mut() {
+        let scraper::Node::Element(el) = node else { continue };
+        if el.name() != "img" { continue }
+        for (name, value) in &mut el.attrs {
+            if &*name.local != "src" || !value.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:")) { continue }
+            if let Some((_, file)) = inline.iter().find(|(cid, _)| cid.eq_ignore_ascii_case(&value[4..])) {
+                *value = file_url(file).into();
+                changed = true;
+            }
         }
     }
-    h
+    if changed { doc.root_element().inner_html() } else { html.to_owned() }
 }
 
 /// Only the inside of an email's page (no scripts, no page head).
@@ -675,9 +696,32 @@ window.pzTake=function(){{const q=Q;Q=[];return JSON.stringify(q);}};
 // (the invisible space that keeps typing out of a formatted word, see mdType, is not sent: taken out
 // of the written part (the start of the html), not of the signature or the quoted mail)
 const ZW=String.fromCharCode(8203),noZw=x=>x.split(ZW).join('');
+const currentSig=()=>ed.querySelector(':scope > .pz-sig');
+function signatureContent(){{
+ const sig=currentSig();
+ if(!sig?.querySelector('.pz-sel,[class=""]'))return sig?.innerHTML;
+ const copy=sig.cloneNode(true);
+ copy.querySelectorAll('.pz-sel,[class=""]').forEach(x=>{{x.classList.remove('pz-sel');if(!x.className)x.removeAttribute('class');}});
+ return copy.innerHTML;
+}}
+ed.querySelectorAll('.pz-sig,.pz-quote,blockquote').forEach(x=>x.setAttribute('spellcheck','false'));
+let automaticSig=signatureContent();
 function sync(){{let h=ed.innerHTML;if(ownNodes().some(x=>x.textContent.includes(ZW))){{const d=ownHtml(),o=d.innerHTML;
  if(h.startsWith(o)){{const w=document.createTreeWalker(d,NodeFilter.SHOW_TEXT);for(let x;(x=w.nextNode());)x.data=noZw(x.data);h=d.innerHTML+h.slice(o.length);}}}}
- post({{t:'html',html:h,text:noZw(ed.innerText)}});}}
+ post({{t:'html',html:h,text:noZw(ed.innerText),signatureEdited:signatureContent()!==automaticSig}});}}
+window.pzSignature=html=>{{
+ const old=currentSig();
+ if(signatureContent()!==automaticSig){{sync();return false;}}
+ if(old?.contains(sel))select(null);
+ if(!html)old?.remove();
+ else {{
+  const sig=old||document.createElement('div');
+  sig.className='pz-sig';sig.spellcheck=false;sig.innerHTML=html;
+  if(!old)ed.insertBefore(sig,ed.querySelector(':scope > .pz-quote'));
+ }}
+ automaticSig=signatureContent();
+ sync();return true;
+}};
 let saved=null;
 function saveSel(){{const s=getSelection();if(s.rangeCount&&ed.contains(s.anchorNode))saved=s.getRangeAt(0).cloneRange();}}
 function restore(){{ed.focus();if(saved){{const s=getSelection();s.removeAllRanges();s.addRange(saved);}}}}
@@ -933,7 +977,7 @@ ed.addEventListener('input',e=>{{if(e.inputType!=='historyUndo')return;const s=g
 ed.addEventListener('keydown',e=>{{if(e.ctrlKey||e.altKey||e.metaKey)return;const s=getSelection(),n=s.anchorNode,o=s.anchorOffset;if(!s.isCollapsed||!zws.has(n))return;
  if(e.key==='Backspace'&&o>0&&n.data[o-1]===ZW)s.collapse(n,o-1);else if(e.key==='Delete'&&n.data[o]===ZW)s.collapse(n,o+1);}});
 window.addEventListener('scroll',()=>{{if(at.style.display==='block')atDraw();}});window.addEventListener('resize',()=>{{if(at.style.display==='block')atDraw();}});
-window.addEventListener('load',()=>{{ed.querySelectorAll('.pz-sig,.pz-quote,blockquote').forEach(x=>x.setAttribute('spellcheck','false'));sync();const r=document.createRange();r.setStart(ed,0);r.collapse(true);saved=r;}});
+window.addEventListener('load',()=>{{sync();const r=document.createRange();r.setStart(ed,0);r.collapse(true);saved=r;}});
 }})();
 </script></body></html>"##,
         content = content,

@@ -15,6 +15,10 @@ pub(super) struct Compose {
     pub(super) focused: bool,
     /// add the signature when sending
     pub(super) signature: bool,
+    keep_signature: bool,
+    signature_edited: bool,
+    sender_email: String,
+    pub(super) switching_sender: Option<(u32, String)>,
     /// pictures pasted or dropped into the text: (content id, file)
     pub(super) images: Vec<(String, String)>,
     /// showing the message as it will look instead of the editor
@@ -143,7 +147,7 @@ impl Original {
             esc(&self.subject)
         );
         let body = if self.forward {
-            inner.to_string()
+            format!("<div class=\"pz-quote\">{inner}</div>")
         } else {
             format!("<blockquote style=\"margin:0 0 0 6px;padding-left:10px;border-left:2px solid #ccc\">{inner}</blockquote>")
         };
@@ -177,103 +181,123 @@ impl Original {
 }
 
 impl MailApp {
-    /// Looks for the signature in sent mail (in the background) whenever new sent mail arrived.
+    /// Gmail settings are authoritative, including an explicitly empty signature.
     pub(super) fn check_signature(&mut self) {
         if let Some(rx) = &self.sig_rx {
-            if let Ok((email, found)) = rx.try_recv() {
+            if let Ok(reply) = rx.try_recv() {
                 self.sig_rx = None;
-                // (looked for another address: the account changed meanwhile, so it is looked for again)
-                if self.store.account.email != email {
-                    self.sig_seen = 0;
-                    return;
-                }
                 let a = &mut self.store.account;
-                match found {
-                    Some(f) if a.signature_auto => {
-                        if a.signature_text != f.text || a.signature_html != f.html {
-                            crate::diag::log(format!("signature found in sent mail ({} lines)", f.text.lines().count()));
-                            a.signature_html = f.html;
-                            a.signature_text = f.text;
-                            a.signature_images = f.images;
+                if !reply.matches(a) {
+                    self.sig_seen = None;
+                } else if a.signature_auto || reply.manual {
+                    self.sig_notice = reply.notice();
+                    if let Some(f) = reply.result {
+                        if !a.signature_auto || a.signature_source != reply.source || (!crate::signature::present(a) && !f.html.is_empty())
+                            || a.signature_text != f.text || a.signature_html != f.html || a.signature_images != f.images {
+                            f.apply(a);
+                            a.signature_source = reply.source;
+                            a.signature_auto = true;
                             self.save_now = true;
                         }
                     }
-                    _ => {}
                 }
             }
             return;
         }
-        if self.loading.is_some() || !self.store.account.signature_auto || (self.shot.is_some() && std::env::var("POCZTA_SIG_TEST").is_err()) {
+        // Account fields are edited in place. Never query Google with a half-typed address.
+        if self.loading.is_some() || !self.store.account.signature_auto || ((self.account_open || self.shot.is_some()) && std::env::var("POCZTA_SIG_TEST").is_err()) {
             return;
         }
-        let n = self.counts().folder_count.get(&Folder::Sent).copied().unwrap_or(0);
-        if n == 0 || n == self.sig_seen {
+        let google = crate::google::ready(&self.store.account);
+        if self.store.account.use_oauth && !google { return }
+        let n = if google { 0 } else { self.counts().folder_count.get(&Folder::Sent).copied().unwrap_or(0) };
+        if self.sig_seen == Some((google, n)) { return }
+        if !google && n == 0 {
+            self.sig_seen = Some((false, 0));
             return;
         }
-        self.sig_seen = n;
-        // newest first; equal times keep the mailbox order, so the sample is the same every time
-        // (the signature is the main account's: only its sent mail is looked at)
+        self.sig_seen = Some((google, n));
+        self.sig_google_at = self.clock();
+        self.sig_rx = Some(self.signature_request(0, &self.store.account, false));
+    }
+
+    pub(super) fn signature_request(&self, index: u32, a: &crate::model::Account, manual: bool) -> Receiver<crate::signature::Refresh> {
+        use crate::signature::{Found, Refresh};
+        let google = a.use_oauth;
+        let online = self.shot.is_none() && !crate::unseen() && std::env::var("POCZTA_OFFLINE").is_err();
+        let account = net::account_id(a);
+        let snapshot = a.clone();
+        // Aliases share a Sent folder but may use unrelated signatures.
         let newest_first = |a: &(NaiveDateTime, usize), b: &(NaiveDateTime, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
-        let mut recent: Vec<(NaiveDateTime, usize)> =
-            self.store.messages.iter().enumerate().filter(|(_, m)| m.folder == Folder::Sent && m.account == 0).map(|(i, m)| (m.date, i)).collect();
+        let mut recent: Vec<(NaiveDateTime, usize)> = if google {
+            vec![]
+        } else {
+            self.store.messages.iter().enumerate()
+                .filter(|(_, m)| m.folder == Folder::Sent && m.account == index && m.from_addr.trim().eq_ignore_ascii_case(a.email.trim()))
+                .map(|(i, m)| (m.date, i)).collect()
+        };
         if recent.len() > 40 {
             recent.select_nth_unstable_by(39, newest_first);
             recent.truncate(40);
         }
         recent.sort_unstable_by(newest_first);
-        let mut sent: Vec<Message> = recent.iter().map(|&(_, i)| self.store.messages[i].clone()).collect();
-        let reader = self.db.as_ref().map(|d| d.reader());
-        let email = self.store.account.email.clone();
+        let sent: Vec<Message> = recent.iter().map(|&(_, i)| self.store.messages[i].clone()).collect();
         let (tx, rx) = channel();
-        self.sig_rx = Some(rx);
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             crate::diag::background_thread();
-            if let Some(r) = reader {
-                for m in &mut sent {
-                    if m.on_disk {
-                        m.body = r.text(m.id).unwrap_or_default();
-                        m.on_disk = false;
-                    }
-                }
-            }
-            let found = std::panic::catch_unwind(|| crate::signature::detect(&sent)).ok().flatten();
-            let _ = tx.send((email, found));
+            let (result, complete, source) = std::panic::catch_unwind(|| {
+                let raw = if google {
+                    if !online || !crate::google::ready(&snapshot) { return (None, false, None) }
+                    crate::google::signature(&snapshot).map(Found::gmail)
+                } else {
+                    crate::signature::detect(&sent)
+                };
+                let Some(raw) = raw else { return (None, false, None) };
+                let (found, source, complete) = raw.refresh(&snapshot, manual, |url| {
+                    if online { crate::signature::download(url, google) } else { None }
+                });
+                (Some(found), complete, Some(source))
+            }).unwrap_or_default();
+            let _ = tx.send(Refresh { account, google, manual, result, complete, source });
             ctx.request_repaint();
         });
+        rx
     }
 
     /// The signature as it will be sent: its formatting and graphics, via the email renderer.
-    pub(super) fn signature_preview(&mut self, ui: &mut Ui) {
-        let a = &self.store.account;
-        if a.signature_html.trim().is_empty() {
-            ui.label(RichText::new(a.signature_text.clone()).size(12.5).color(TEXT()));
+    pub(super) fn signature_preview(&mut self, ui: &mut Ui, account: u32) {
+        let a = self.account_ref(account);
+        self.show_signature(ui, a.signature_html.clone(), a.signature_text.clone(), a.signature_images.clone());
+    }
+
+    pub(super) fn show_signature(&mut self, ui: &mut Ui, html: String, text: String, images: Vec<(String, String)>) {
+        if html.trim().is_empty() {
+            ui.label(RichText::new(text).size(12.5).color(TEXT()));
             return;
         }
-        let html = a.signature_html.clone();
         let blocks = match &self.sig_blocks {
             Some((h, b)) if *h == html => b.clone(),
             _ => {
-                let b = Arc::new(html::parse(&format!("<html><body>{html}</body></html>")));
+                let b = Arc::new(html::parse(&format!("<html><body><div style=\"color:#222\">{html}</div></body></html>")));
                 self.sig_blocks = Some((html, b.clone()));
                 b
             }
         };
         let mut m = Message::blank();
-        m.inline = self.store.account.signature_images.clone();
-        self.render_html(ui, &m, &blocks);
+        m.inline = images;
+        // Imported signatures often specify dark ink and assume a white page.
+        egui::Frame::new().fill(Color32::WHITE).inner_margin(6).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            self.render_html(ui, &m, &blocks);
+        });
     }
 
     /// What the formatted writing field starts with: the text (`text_html`, already HTML), the
-    /// signature (main account only) and the quoted message as it looked, its pictures shown
+    /// signature for this sender and the quoted message as it looked, its pictures shown
     /// from their files.
     pub(super) fn start_content(&self, account: u32, text_html: &str, original: Option<&Original>) -> String {
-        let a = &self.store.account;
-        // (the signature found in sent mail is the main account's)
-        let sig = (account == 0 && a.signature_on && !a.signature_text.trim().is_empty()).then(|| {
-            let h = if a.signature_html.trim().is_empty() { crate::signature::text_to_html(&a.signature_text) } else { a.signature_html.clone() };
-            crate::compose_view::show_cids(&h, &a.signature_images)
-        });
+        let sig = crate::signature::for_editor(self.account_ref(account));
         let quote = original.map(|o| {
             let html = (!o.html_path.is_empty())
                 .then(|| std::fs::read_to_string(&o.html_path).ok())
@@ -295,6 +319,10 @@ impl MailApp {
         // The app's own writing field (Rust, in the window itself) is the one used: a browser view
         // in the window took the keyboard from "Do" / "Temat" now and then. The browser field
         // stays only on request (POCZTA_WEB_EDITOR).
+        let draft = draft_id.and_then(|id| self.msg(id)).filter(|m| m.folder == Folder::Drafts);
+        let formatted_draft = draft.is_some_and(|m| !m.html_path.is_empty() && !m.ai_editable);
+        let sender_email = draft.map(|m| m.from_addr.trim()).filter(|s| !s.is_empty())
+            .unwrap_or(&self.account_ref(account).email).to_owned();
         let page = if self.mail_view.failed || std::env::var("POCZTA_PLAIN_EDITOR").is_ok() {
             None
         } else {
@@ -305,6 +333,7 @@ impl MailApp {
             let draft_html = draft_html.or_else(|| self.compose_start.clone());
             let content = match draft_html {
                 Some(h) => crate::compose_view::body_of(&h),
+                None if formatted_draft => crate::signature::text_to_html(&body),
                 None => {
                     let text = if body.trim().is_empty() { String::new() } else { crate::signature::text_to_html(&body) };
                     self.start_content(account, &text, original.as_ref())
@@ -350,7 +379,11 @@ impl MailApp {
             original,
             show_original: true,
             focused: false,
-            signature: account == 0 && self.store.account.signature_on && !self.store.account.signature_text.trim().is_empty(),
+            keep_signature: self.compose_start.is_some() || formatted_draft,
+            signature_edited: false,
+            switching_sender: None,
+            sender_email,
+            signature: !formatted_draft && self.account_ref(account).signature_on && crate::signature::usable(self.account_ref(account)),
             images: vec![],
             preview: false,
             page,
@@ -374,7 +407,6 @@ impl MailApp {
         }
         let contacts = self.contacts.clone();
         let can_send = self.can_connect();
-        let sig_text = self.store.account.signature_text.clone();
         let acc_name = self.store.account.display_name.clone();
         let _acc_email = self.store.account.email.clone();
         // every account (for "Od:"), the main one first
@@ -396,6 +428,8 @@ impl MailApp {
             let title = if c.subject.trim().is_empty() { t!("compose.window.new_message").into_owned() } else { c.subject.clone() };
             let mut outcome: Option<&'static str> = None;
             let from_acc = self.account_for(c.account);
+            let sender_changed = !c.sender_email.eq_ignore_ascii_case(&from_acc.email);
+            let has_signature = crate::signature::usable(&from_acc);
             let from_line = format!("{} <{}>", from_acc.display_name, from_acc.email);
             // Each message gets its own frameless window that can be moved anywhere on screen.
             let mut builder = egui::ViewportBuilder::default()
@@ -505,6 +539,7 @@ impl MailApp {
                     }
                     // Line 1: send, from, save / discard, window buttons.
                     ui.horizontal(|ui| {
+                        if c.switching_sender.is_some() { ui.disable(); }
                         let send = ui.add(
                             egui::Button::new(RichText::new(t!("compose.window.send")).color(Color32::WHITE).size(14.0))
                                 .fill(PRIMARY)
@@ -544,7 +579,7 @@ impl MailApp {
                                 let (tx, rx) = std::sync::mpsc::channel();
                                 let rctx = ui.ctx().clone();
                                 std::thread::spawn(move || {
-                                    let _ = tx.send(crate::compose_view::pick_files(owner));
+                                    let _ = tx.send(crate::compose_view::pick_files(owner, false));
                                     rctx.request_repaint();
                                 });
                                 c.picking = Some(rx);
@@ -553,7 +588,7 @@ impl MailApp {
                             ui.add_space(10.0);
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 let room = ui.available_width().max(40.0);
-                                if accounts.len() > 1 {
+                                if accounts.len() > 1 || sender_changed {
                                     // several accounts: which one it is sent from
                                     let want = text_width(ui, &from_line, FontId::proportional(14.0)) + 34.0;
                                     egui::ComboBox::from_id_salt(("from", c.key))
@@ -561,9 +596,35 @@ impl MailApp {
                                         .truncate()
                                         .selected_text(RichText::new(&from_line).color(MUTED()))
                                         .show_ui(ui, |ui| {
-                                            for (k, label) in accounts.iter().enumerate() {
-                                                ui.selectable_value(&mut c.account, k as u32, label);
+                                            let ready = c.page.is_none() || c.web_failed || ui.ctx().embed_viewports() || c.web_html.is_some();
+                                            if c.keep_signature || c.signature_edited {
+                                                ui.label(t!("ui.settings.account.signature_keep"));
                                             }
+                                            ui.add_enabled_ui(ready && c.pending.is_none() && c.switching_sender.is_none(), |ui| {
+                                                for (k, label) in accounts.iter().enumerate() {
+                                                    let selected = k as u32 == c.account && !sender_changed;
+                                                    if ui.selectable_label(selected, label).clicked() && !selected {
+                                                        if c.error.as_deref() == Some(t!("ui.settings.account.signature_switch_failed").as_ref())
+                                                            || c.error.as_deref() == Some(t!("ui.settings.account.signature_changed_sender").as_ref()) {
+                                                            c.error = None;
+                                                        }
+                                                        let a = self.account_ref(k as u32);
+                                                        if !c.keep_signature && !c.signature_edited {
+                                                            if let Some(web) = &c.web {
+                                                                if web.replace_signature(crate::signature::for_editor(a)) {
+                                                                    c.switching_sender = Some((k as u32, a.email.clone()));
+                                                                } else {
+                                                                    c.error = Some(t!("ui.settings.account.signature_switch_failed").into_owned());
+                                                                }
+                                                                continue;
+                                                            }
+                                                            c.signature = a.signature_on && crate::signature::usable(a);
+                                                        }
+                                                        c.account = k as u32;
+                                                        c.sender_email = a.email.clone();
+                                                    }
+                                                }
+                                            });
                                         })
                                         .response
                                         .on_hover_text(&from_line);
@@ -713,7 +774,20 @@ impl MailApp {
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(160));
                             for msg in v.messages() {
                                 match msg {
-                                    crate::compose_view::Msg::Html { html, text } => {
+                                    crate::compose_view::Msg::SignatureReplaced(ok) => {
+                                        if let Some((index, email)) = c.switching_sender.take() {
+                                            if ok {
+                                                let a = self.account_ref(index);
+                                                c.signature = a.signature_on && crate::signature::usable(a);
+                                                c.account = index;
+                                                c.sender_email = email;
+                                            } else {
+                                                c.error = Some(t!("ui.settings.account.signature_switch_failed").into_owned());
+                                            }
+                                        }
+                                    }
+                                    crate::compose_view::Msg::Html { html, text, signature_edited } => {
+                                        c.signature_edited = signature_edited;
                                         if std::env::var("POCZTA_ATTACH_TEST").is_ok() && c.files.is_empty() {
                                             // test: two files attached, files being dragged over the field
                                             let dir = std::env::current_dir().unwrap_or_default();
@@ -1001,7 +1075,7 @@ Wpisy są **gotowe** i *sprawdzone*:
                         let orig_head = if c.original.is_some() { 30.0 } else { 0.0 };
                         // the signature gets up to half the window (it scrolls if it is taller still)
                         let sig_box = (ui.available_height() * 0.45).clamp(120.0, 340.0);
-                        let sig_h = if sig_text.trim().is_empty() { 0.0 } else if c.signature { 30.0 + sig_box } else { 28.0 };
+                        let sig_h = if !has_signature { 0.0 } else if c.signature { 30.0 + sig_box } else { 28.0 };
                         let pics = crate::rich::images(&c.body);
                         let strip_h = if pics.is_empty() { 0.0 } else { 66.0 };
                         let free = (ui.available_height() - footer - orig_head - sig_h - 32.0 - strip_h).max(80.0);
@@ -1191,8 +1265,8 @@ Wpisy są **gotowe** i *sprawdzone*:
                                 }
                             }
                         }
-                        // the signature (from Gmail's sent mail), added when sending; can be left out
-                        if !sig_text.trim().is_empty() {
+                        // The selected account’s signature can be left out.
+                        if has_signature {
                             ui.add_space(2.0);
                             ui.checkbox(&mut c.signature, RichText::new(t!("compose.view.add_signature")).size(12.5).color(MUTED()));
                             if c.signature {
@@ -1200,7 +1274,7 @@ Wpisy są **gotowe** i *sprawdzone*:
                                 egui::ScrollArea::vertical().id_salt(("csig", c.key)).max_height(sig_box).show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.add_space(24.0);
-                                        ui.vertical(|ui| self.signature_preview(ui));
+                                        ui.vertical(|ui| self.signature_preview(ui, c.account));
                                     });
                                 });
                             }
@@ -1325,6 +1399,10 @@ Wpisy są **gotowe** i *sprawdzone*:
             if !open && outcome.is_none() && !c.ask_close {
                 outcome = Some("closing");
             }
+            if c.switching_sender.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                continue;
+            }
             // the formatted field: first get what it holds right now, then send / save
             if let Some(v) = c.web.as_ref() {
                 if let Some(o) = outcome.take() {
@@ -1360,6 +1438,10 @@ Wpisy są **gotowe** i *sprawdzone*:
                     ctx.request_repaint();
                     None
                 };
+            }
+            if outcome == Some("send") && !c.sender_email.eq_ignore_ascii_case(&self.account_ref(c.account).email) {
+                c.error = Some(t!("ui.settings.account.signature_changed_sender").into_owned());
+                outcome = None;
             }
             if outcome == Some("send") && c.to.trim().is_empty() {
                 c.error = Some(t!("compose.error.no_recipient").into_owned());
@@ -1416,11 +1498,12 @@ Wpisy są **gotowe** i *sprawdzone*:
                     inline = vec![];
                 }
             } else if o == "send" {
-                let use_sig = c.signature && !self.store.account.signature_text.trim().is_empty();
+                let sender = self.account_ref(c.account);
+                let use_sig = c.signature && crate::signature::usable(sender);
                 let quote = orig.as_ref().and_then(|o| o.as_html());
-                let (plain, h) = build_bodies(&c.body, use_sig.then_some(&self.store.account), quote.as_deref());
+                let (plain, h) = build_bodies(&c.body, use_sig.then_some(sender), quote.as_deref());
                 if use_sig {
-                    inline.extend(self.store.account.signature_images.iter().cloned());
+                    inline.extend(sender.signature_images.iter().cloned());
                 }
                 if quote.is_some() {
                     // the quoted message's own pictures go along with it
@@ -1439,7 +1522,7 @@ Wpisy są **gotowe** i *sprawdzone*:
                 continue;
             }
             let folder = if o == "send" { Folder::Outbox } else { Folder::Drafts };
-            let id = match c.draft_id {
+            let id = match c.draft_id.filter(|&id| self.msg(id).is_some_and(|m| m.folder == Folder::Drafts)) {
                 Some(id) => id,
                 None => {
                     let id = self.store.new_id();
@@ -1479,7 +1562,7 @@ Wpisy są **gotowe** i *sprawdzone*:
                 m.account = c.account;
                 m.folder = folder;
                 m.from_name = acc.display_name.clone();
-                m.from_addr = acc.email.clone();
+                m.from_addr = c.sender_email.clone();
                 m.to = c.to.clone();
                 m.cc = c.cc.clone();
                 m.subject = if c.subject.trim().is_empty() { t!("compose.no_subject").into_owned() } else { c.subject.clone() };
@@ -1520,11 +1603,13 @@ pub(super) fn build_bodies(body: &str, sig: Option<&crate::model::Account>, quot
     let cut = body.find("\n\n------ ").unwrap_or(body.len());
     let (mine, quoted) = body.split_at(cut);
     let mut plain = crate::rich::plain(mine.trim_end());
-    let mut html = format!("<div style=\"font-family:Arial,sans-serif;font-size:14px\">{}", crate::rich::to_html(mine.trim_end()));
+    let mut html = format!("<div class=\"pz-message\" style=\"font-family:Arial,sans-serif;font-size:14px\">{}", crate::rich::to_html(mine.trim_end()));
     if let Some(acc) = sig {
-        plain.push_str(&format!("\n\n-- \n{}", acc.signature_text.trim()));
+        if !acc.signature_text.trim().is_empty() {
+            plain.push_str(&format!("\n\n-- \n{}", acc.signature_text.trim()));
+        }
         let sig_html = if acc.signature_html.trim().is_empty() { crate::signature::text_to_html(&acc.signature_text) } else { acc.signature_html.clone() };
-        html.push_str(&format!("<br>{sig_html}"));
+        html.push_str(&format!("<br><div class=\"pz-sig\">{sig_html}</div>"));
     }
     plain.push_str(quoted);
     if let Some(q) = quote_html {
