@@ -119,6 +119,12 @@ pub struct Message {
     /// dmarc=fail", see `phish::auth_results`); empty for older mail and mail without the header.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub auth: String,
+    /// Fingerprint of the original IMAP bytes (headers only while partial).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_id: Option<std::num::NonZeroU64>,
+    /// Message-ID shared by a header, its full body and the local SMTP copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail_id: Option<std::num::NonZeroU64>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -155,6 +161,8 @@ impl Message {
             ai: false,
             ai_editable: false,
             auth: String::new(),
+            wire_id: None,
+            mail_id: None,
         }
     }
 }
@@ -241,10 +249,20 @@ pub fn cache_dir() -> std::path::PathBuf {
     #[cfg(not(test))]
     let dir = {
         let base = std::env::var("LOCALAPPDATA").or_else(|_| std::env::var("APPDATA")).unwrap_or_else(|_| ".".into());
-        std::path::Path::new(&base).join("Poczta").join("cache")
+        std::env::var_os("POCZTA_DATA_DIR").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(&base).join("Poczta")).join("cache")
     };
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// A draft or queued message must never reference missing or incomplete content.
+pub fn cache_put_checked(bytes: &[u8], ext: &str) -> std::io::Result<String> {
+    let path = cache_put(bytes, ext);
+    if std::fs::read(&path)? != bytes {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(path)
 }
 
 /// Saves bytes in the cache under a name made from their content; returns the file path.
@@ -429,6 +447,31 @@ impl Account {
     }
 }
 
+pub type MailTemplate = (String, String, String, Option<String>);
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedQuote {
+    pub path: String,
+    pub inline: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct NativeDraft {
+    pub markup: Option<String>,
+    pub signature: bool,
+    pub boundary: usize,
+    pub quote: Option<SavedQuote>,
+}
+
+#[test]
+fn checked_cache_rejects_incomplete_content() {
+    let bytes = b"draft with a link to https://example.com";
+    let path = cache_put_checked(bytes, "html").unwrap();
+    std::fs::write(&path, b"incomplete").unwrap();
+    assert!(cache_put_checked(bytes, "html").is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Store {
     pub next_id: u64,
@@ -455,6 +498,27 @@ pub struct Store {
     /// Accounts (by address) whose stored mail got its copied people (DW) from the server.
     #[serde(default)]
     pub copies_read: Vec<String>,
+    #[serde(default)]
+    pub deliveries: std::collections::BTreeMap<u64, Delivery>,
+    #[serde(default)]
+    pub senders: std::collections::BTreeMap<u64, String>,
+    /// Editable native markup while a queued message can still return to Drafts.
+    #[serde(default)]
+    pub native_sources: std::collections::BTreeMap<u64, NativeDraft>,
+    #[serde(default)]
+    pub reply_headers: std::collections::BTreeMap<u64, (String, String)>,
+    #[serde(default)]
+    pub compose_templates: Vec<MailTemplate>,
+    #[serde(default)]
+    pub compose_domains: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Delivery {
+    /// UTC milliseconds. A message may leave only after a committed transition to Review.
+    Waiting(i64),
+    Review,
+    Failed,
 }
 
 /// A further mail account and how far its folders are synced.
@@ -488,6 +552,12 @@ impl Store {
             trash_sync: None,
             junk_sync: None,
             copies_read: vec![],
+            deliveries: Default::default(),
+            senders: Default::default(),
+            native_sources: Default::default(),
+            reply_headers: Default::default(),
+            compose_templates: vec![],
+            compose_domains: String::new(),
         }
     }
 
@@ -517,6 +587,12 @@ impl Store {
             trash_sync: None,
             junk_sync: None,
             copies_read: vec![],
+            deliveries: Default::default(),
+            senders: Default::default(),
+            native_sources: Default::default(),
+            reply_headers: Default::default(),
+            compose_templates: vec![],
+            compose_domains: String::new(),
         };
 
         type Row<'a> = (Folder, &'a str, &'a str, &'a str, &'a str, NaiveDateTime, bool, bool, Vec<&'a str>, &'a str);
@@ -613,6 +689,8 @@ impl Store {
                 ai: false,
                 ai_editable: false,
                 auth: String::new(),
+                wire_id: None,
+                mail_id: None,
             });
         }
 
@@ -692,6 +770,48 @@ pub fn split_address(s: &str) -> (String, String) {
         }
     }
     (s.to_string(), s.to_string())
+}
+
+/// The people in an address list ("Name <a@b>, \"Surname, Name\" <c@d>"), as (name, address);
+/// commas inside quotes or brackets don't split.
+pub fn people_in(list: &str) -> Vec<(String, String)> {
+    if let Ok(mailboxes) = crate::net::recipient_mailboxes(list) {
+        return mailboxes.into_iter().map(|m| {
+            let addr = m.email.to_string();
+            (m.name.unwrap_or_else(|| addr.clone()), addr)
+        }).collect();
+    }
+    // Older cached headers may have display names without RFC quoting.
+    let mut out = Vec::new();
+    let (mut quoted, mut angle, mut start) = (false, false, 0);
+    let mut escaped = false;
+    let mut push = |piece: &str| {
+        if !piece.trim().is_empty() {
+            out.push(split_address(piece));
+        }
+    };
+    for (i, ch) in list.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quoted && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '"' => quoted = !quoted,
+            '<' if !quoted => angle = true,
+            '>' if !quoted => angle = false,
+            ',' | ';' if !quoted && !angle => {
+                push(&list[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    push(&list[start..]);
+    out
 }
 
 /// The start of a text in one line, for the message list.

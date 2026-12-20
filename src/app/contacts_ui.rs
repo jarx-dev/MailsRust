@@ -289,8 +289,7 @@ impl MailApp {
                 crate::contacts::recipients_field(ui, &mut self.book_add, &t!("compose.window.type_name"), w, &contacts, ("book-add", 0));
                 if ui.button(t!("compose.contacts.add")).clicked() {
                     let text = std::mem::take(&mut self.book_add);
-                    for part in text.split([',', ';']).map(str::trim).filter(|p| p.contains('@')) {
-                        let (name, addr) = crate::model::split_address(part);
+                    for (name, addr) in crate::model::people_in(&text).into_iter().filter(|(_, a)| a.contains('@')) {
                         self.book.add_to_group(&g, &name, &addr);
                     }
                     self.book_changed();
@@ -443,7 +442,7 @@ impl MailApp {
             self.set_status(t!("compose.contacts.deleted"));
         }
         if write {
-            let to = if e.name.trim().is_empty() { first } else { format!("{} <{}>", e.name.trim(), first) };
+            let to = crate::net::mailbox_text(&e.name, &first);
             self.module = Module::Mail;
             self.open_composer(to, String::new(), String::new(), String::new(), None, None);
         }

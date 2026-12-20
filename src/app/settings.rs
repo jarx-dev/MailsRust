@@ -312,6 +312,7 @@ impl MailApp {
     /// Agent access (MCP): when switched on, the server runs on the Tailscale address and lets in
     /// whoever has the key; switched off, agents are turned away (shared links keep working).
     pub(super) fn start_agents(&mut self) {
+        if std::env::var_os("POCZTA_OFFLINE").is_some() { return; }
         // (a picture has its own made-up key, see `MailApp::new`)
         if self.shot.is_some() {
             return;
@@ -401,6 +402,7 @@ impl MailApp {
 
     /// Links shared before (and not expired) work again after the app restarts.
     pub(super) fn restore_ai_shares(&mut self) {
+        if std::env::var_os("POCZTA_OFFLINE").is_some() { return; }
         let now = Local::now().timestamp();
         let ids: std::collections::HashSet<u64> = self.store.messages.iter().map(|m| m.id).collect();
         // (a message whose attachment list just lost pictures: its old links would give other files)
@@ -580,7 +582,7 @@ impl MailApp {
         }
         let oauth = self.google_calendar();
         let urls: Vec<String> = crate::gcal::urls(&self.gcal_text).into_iter().filter(|u| !crate::gcal::is_script(u)).collect();
-        if (!oauth && urls.is_empty()) || self.gcal_rx.is_some() || self.loading.is_some() || self.shot.is_some() {
+        if std::env::var_os("POCZTA_OFFLINE").is_some() || (!oauth && urls.is_empty()) || self.gcal_rx.is_some() || self.loading.is_some() || self.shot.is_some() {
             return;
         }
         let now = self.clock();
@@ -1000,8 +1002,9 @@ impl MailApp {
         let Some((which, mut a)) = self.extra_edit.clone() else { return };
         let mut open = true;
         let (mut save, mut remove, mut cancel) = (false, false, false);
+        let writable = self.queue_writable();
         crate::signature::bind(&mut a);
-        let composing = which.is_some_and(|k| self.composers.iter().any(|c| {
+        let composing = !self.sending.is_empty() || which.is_some_and(|k| self.composers.iter().any(|c| {
             let index = k as u32 + 1;
             c.account == index || c.switching_sender.is_some() || c.draft_id.and_then(|id| self.msg(id)).is_some_and(|m| m.account == index)
         }));
@@ -1092,7 +1095,7 @@ impl MailApp {
             ui.horizontal(|ui| {
                 let address_ok = !composing || which.is_some_and(|k| self.account_ref(k as u32 + 1).email.eq_ignore_ascii_case(&a.email));
                 let ready = address_ok && self.extra_sig_edit.is_none() && self.extra_sig_rx.is_none() && !a.email.trim().is_empty() && !a.imap_host.trim().is_empty() && !a.password.is_empty();
-                if ui.add_enabled(ready, egui::Button::new(RichText::new(t!("ui.settings.account.save_check")).color(Color32::WHITE)).fill(ACCENT())).clicked() {
+                if ui.add_enabled(writable && ready, egui::Button::new(RichText::new(t!("ui.settings.account.save_check")).color(Color32::WHITE)).fill(ACCENT())).clicked() {
                     save = true;
                 }
                 if ui.button(t!("ui.settings.account.cancel")).clicked() {
@@ -1100,7 +1103,8 @@ impl MailApp {
                 }
                 if which.is_some() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add_enabled(!composing && self.extra_sig_edit.is_none(), egui::Button::new(RichText::new(t!("ui.settings.account.remove")).color(FLAG))).on_hover_text(t!("ui.settings.account.remove_hint")).clicked() {
+                        let hint = if writable { t!("ui.settings.account.signature_busy") } else { t!("core.outbox.no_save") };
+                        if ui.add_enabled(writable && !composing && self.extra_sig_edit.is_none(), egui::Button::new(RichText::new(t!("ui.settings.account.remove")).color(FLAG))).on_disabled_hover_text(hint).on_hover_text(t!("ui.settings.account.remove_hint")).clicked() {
                             remove = true;
                         }
                     });
@@ -1121,7 +1125,11 @@ impl MailApp {
                 a.display_name = a.email.trim().to_string();
             }
             match which {
-                Some(k) if k < self.store.extra.len() => self.store.extra[k].account = a,
+                Some(k) if k < self.store.extra.len() => {
+                    let old = net::account_id(&self.store.extra[k].account);
+                    self.store.extra[k].account = a;
+                    self.detach_changed_mailbox(k as u32 + 1, &old);
+                }
                 _ => {
                     self.store.extra.push(crate::model::ExtraAccount { account: a, ..Default::default() });
                     let acct = self.store.extra.len() as u32;
@@ -1137,8 +1145,17 @@ impl MailApp {
             return;
         }
         if remove {
+            if !self.queue_writable() { self.set_status(t!("core.outbox.no_save")); return; }
             if let Some(k) = which.filter(|k| *k < self.store.extra.len()) {
                 let acct = k as u32 + 1;
+                let removed: Vec<_> = self.store.messages.iter().filter(|m| m.account == acct).map(|m| m.id).collect();
+                for id in removed {
+                    self.cancel_delivery(id);
+                    self.store.reply_headers.remove(&id);
+                    self.store.native_sources.remove(&id);
+                }
+                self.readers.retain(|r| r.msg.account != acct);
+                for r in self.readers.iter_mut().filter(|r| r.msg.account > acct) { r.msg.account -= 1; }
                 self.store.extra.remove(k);
                 // its messages go; the accounts after it move one place up
                 self.store.messages.retain(|m| m.account != acct);
@@ -1150,8 +1167,9 @@ impl MailApp {
                     *x -= 1;
                 }
                 // Removal is disabled while a window uses this sender.
-                for c in self.composers.iter_mut().filter(|c| c.account > acct) {
-                    c.account -= 1;
+                for c in &mut self.composers {
+                    if c.account > acct { c.account -= 1; }
+                    if c.start_account > acct { c.start_account -= 1; }
                 }
                 // (downloads on their way name accounts by their old places: their answers are
                 // dropped, see NetResult::Full, and opening a message asks again)
@@ -1431,21 +1449,43 @@ impl MailApp {
         }
     }
 
+    pub(super) fn commit_account_edit(&mut self, draft: crate::model::Account) {
+        let old_mailbox = net::account_id(&self.store.account);
+        let a = &mut self.store.account;
+        a.email = draft.email;
+        a.display_name = draft.display_name;
+        a.demo_name = draft.demo_name;
+        a.username = draft.username;
+        a.imap_host = draft.imap_host;
+        a.imap_port = draft.imap_port;
+        a.smtp_host = draft.smtp_host;
+        a.smtp_port = draft.smtp_port;
+        a.password = draft.password;
+        a.use_oauth = draft.use_oauth;
+        a.oauth_client_id = draft.oauth_client_id;
+        a.oauth_client_secret = draft.oauth_client_secret;
+        crate::signature::bind(a);
+        self.detach_changed_mailbox(0, &old_mailbox);
+        self.save_now = true;
+    }
+
     pub(super) fn account_ui(&mut self, ctx: &egui::Context) {
         if !self.account_open {
             return;
         }
         let mut open = true;
         let mut save_and_check = false;
+        crate::signature::bind(&mut self.store.account);
+        let mut draft = self.account_edit.take().unwrap_or_else(|| self.store.account.clone());
         let mut start_sign_in = false;
         let mut refresh_signature = false;
         // the window fits on the screen; what does not fit scrolls
         crate::theme::dialog(ctx, "account", &t!("ui.settings.account.title"), 660.0, &mut open, |ui| {
                 let signing_in = self.signing_in;
+                if signing_in { ui.disable(); }
                 let sign_in_error = self.sign_in_error.clone();
                 let show_setup = self.oauth_setup;
-                let a = &mut self.store.account;
-                crate::signature::bind(a);
+                let a = &mut draft;
                 let composing = self.composers.iter().any(|c| c.account == 0 || c.switching_sender.is_some());
                 // (an account already on Gmail needs no Gmail preset: only "Zaloguj przez Google" stays)
                 if a.imap_host != "imap.gmail.com" {
@@ -1469,7 +1509,7 @@ impl MailApp {
                     }
                     ui.end_row();
                     ui.label(t!("ui.settings.account.email"));
-                    let r = ui.add_enabled(self.sig_edit.is_none() && !composing, egui::TextEdit::singleline(&mut a.email).hint_text(t!("ui.settings.gmail_hint")).desired_width(300.0));
+                    let r = ui.add_enabled(self.sig_edit.is_none() && !composing && a.oauth_refresh_token.is_empty(), egui::TextEdit::singleline(&mut a.email).hint_text(t!("ui.settings.gmail_hint")).desired_width(300.0));
                     if r.changed() {
                         self.sig_seen = None;
                         self.sig_rx = None;
@@ -1496,6 +1536,11 @@ impl MailApp {
                             );
                             if ui.small_button(t!("ui.settings.account.sign_out")).clicked() {
                                 a.oauth_refresh_token.clear();
+                                self.store.account.oauth_refresh_token.clear();
+                                a.oauth_scopes.clear();
+                                self.store.account.oauth_scopes.clear();
+                                a.google_hd = None;
+                                self.store.account.google_hd = None;
                             }
                         });
                     } else {
@@ -1625,6 +1670,10 @@ impl MailApp {
                 ui.separator();
                 ui.label(RichText::new(t!("ui.settings.account.signature")).strong());
 
+                if !draft.email.trim().eq_ignore_ascii_case(self.store.account.email.trim()) {
+                    self.sig_panel = None;
+                    ui.small(t!("ui.settings.account.signature_save_first"));
+                } else {
                 let a = &mut self.store.account;
                 if composing { ui.small(t!("ui.settings.account.signature_busy")); }
                 let was_editing = self.sig_edit.is_some();
@@ -1666,6 +1715,7 @@ impl MailApp {
                         ui.label(t!("ui.settings.account.signature_none"));
                     }
                 }
+                }
                 if crate::google::ready(&self.store.account) {
                     ui.add_space(8.0);
                     ui.separator();
@@ -1687,20 +1737,29 @@ impl MailApp {
                     }
                 });
             });
-        if refresh_signature {
-            self.sig_rx = Some(self.signature_request(0, &self.store.account, true));
-            self.sig_notice = None;
-        }
         if !open && !self.sig_edit.as_ref().is_some_and(|e| e.saving.is_some()) {
             self.account_open = false;
             self.save_now = true;
         }
         if !self.account_open { self.sig_edit = None; }
+        if !self.account_open || save_and_check || start_sign_in || refresh_signature {
+            self.commit_account_edit(draft);
+        } else {
+            self.account_edit = Some(draft);
+        }
+        if refresh_signature {
+            self.sig_rx = Some(self.signature_request(0, &self.store.account, true));
+            self.sig_notice = None;
+        }
         // While the one-time setup is shown, keep looking for Google's downloaded file.
         let now = ctx.input(|i| i.time);
         if self.sig_edit.is_none() && self.oauth_setup && self.store.account.oauth_client_id.trim().is_empty() && now - self.last_scan > 2.0 {
             self.last_scan = now;
             if self.find_google_client() {
+                if let Some(edit) = &mut self.account_edit {
+                    edit.oauth_client_id.clone_from(&self.store.account.oauth_client_id);
+                    edit.oauth_client_secret.clone_from(&self.store.account.oauth_client_secret);
+                }
                 self.oauth_setup = false;
                 start_sign_in = true;
             }

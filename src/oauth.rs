@@ -322,6 +322,29 @@ pub fn forget_tokens() {
 
 /// A short-lived access token from the saved refresh token (kept while it is valid).
 pub fn access_token(client_id: &str, client_secret: &str, refresh_token: &str) -> Result<String, String> {
+    access_token_for_submission(client_id, client_secret, refresh_token).map_err(|(message, _)| message)
+}
+
+fn refresh_response(reader: impl std::io::Read) -> Result<serde_json::Value, (String, bool)> {
+    serde_json::from_reader(reader).map_err(|e| (e.to_string(), e.is_io() || e.is_eof()))
+}
+
+#[test]
+fn refresh_response_distinguishes_interruption_from_invalid_json() {
+    struct Broken(std::io::ErrorKind);
+    impl std::io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> { Err(self.0.into()) }
+    }
+    for kind in [std::io::ErrorKind::ConnectionReset, std::io::ErrorKind::TimedOut] {
+        assert!(refresh_response(Broken(kind)).unwrap_err().1);
+    }
+    assert!(refresh_response(&b"{"[..]).unwrap_err().1);
+    assert!(!refresh_response(&b"{invalid}"[..]).unwrap_err().1);
+    assert!(refresh_response(&br#"{"error":"invalid_grant"}"#[..]).unwrap().get("access_token").is_none());
+}
+
+/// Returns the error and whether a refresh may succeed on a later attempt.
+pub fn access_token_for_submission(client_id: &str, client_secret: &str, refresh_token: &str) -> Result<String, (String, bool)> {
     if let Some((token, until)) = TOKENS.lock().ok().and_then(|t| t.get(refresh_token).cloned()) {
         if std::time::Instant::now() < until {
             return Ok(token);
@@ -335,20 +358,24 @@ pub fn access_token(client_id: &str, client_secret: &str, refresh_token: &str) -
     if !client_secret.trim().is_empty() {
         form.push(("client_secret", client_secret.trim()));
     }
-    let v: serde_json::Value = agent()?
+    let response = agent().map_err(|e| (e, false))?
         .post(TOKEN_URL)
         .send_form(&form)
         .map_err(|e| {
+            let retry = matches!(&e, ureq::Error::Status(408 | 429 | 500..=599, _))
+                || matches!(&e, ureq::Error::Transport(t) if matches!(t.kind(),
+                    ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Io));
             let t = error_text(e);
             if t.contains("invalid_grant") || t.contains("expired") || t.contains("revoked") {
-                t!("cal.oauth.login_again", err = t).into_owned()
+                (t!("cal.oauth.login_again", err = t).into_owned(), false)
             } else {
-                t
+                (t, retry)
             }
         })?
-        .into_json()
-        .map_err(|e| e.to_string())?;
-    let token: String = v.get("access_token").and_then(|x| x.as_str()).map(String::from).ok_or_else(|| t!("cal.oauth.no_access_token").into_owned())?;
+        .into_reader();
+    let v = refresh_response(response)?;
+    let token: String = v.get("access_token").and_then(|x| x.as_str()).map(String::from)
+        .ok_or_else(|| (t!("cal.oauth.no_access_token").into_owned(), false))?;
     let life = v.get("expires_in").and_then(|x| x.as_u64()).unwrap_or(3600);
     // handed out only while it has 30 minutes left: a connection waiting for new mail lives 25
     // minutes on the token it signed in with

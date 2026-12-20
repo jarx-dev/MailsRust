@@ -42,32 +42,64 @@ pub(super) enum Action {
     BlockSender(String),
 }
 
+fn reply_copies(m: &Message, me: &str, to: &str) -> String {
+    let mut recipients = std::collections::HashSet::from([me.to_lowercase(), m.from_addr.to_lowercase()]);
+    recipients.extend(crate::model::people_in(to).into_iter().map(|(_, a)| a.to_lowercase()));
+    [&m.to, &m.cc].into_iter().flat_map(|list| crate::model::people_in(list))
+        .map(|(_, address)| address)
+        .filter(|a| !a.is_empty() && recipients.insert(a.to_lowercase()))
+        .collect::<Vec<_>>().join(", ")
+}
+
+#[test]
+fn reply_copies_preserve_full_addresses_and_quoted_names() {
+    let mut m = Message::blank();
+    m.to = "ann@example.org".into();
+    m.cc = r#""Doe, Jane" <j@example.org>; n@example.org, N@example.org, me@example.org"#.into();
+    assert_eq!(reply_copies(&m, "me@example.org", &m.to), "j@example.org, n@example.org");
+}
+
 impl MailApp {
     /// Who a reply goes to and its subject: (to, copies, subject). With `all`, everyone else on
     /// the message is copied too (not the account it came to).
     pub(super) fn reply_heads(&self, m: &Message, all: bool) -> (String, String, String) {
         // (the address of the account the message came to)
         let me = self.account_ref(m.account).email.to_lowercase();
-        // the person written back to, with their name (unless the name would confuse the list)
         let to = if m.folder == Folder::Sent {
             m.to.clone()
-        } else if m.from_name.trim().is_empty() || m.from_name == m.from_addr || m.from_name.contains([',', ';', '"', '<', '>']) {
-            m.from_addr.clone()
         } else {
-            format!("{} <{}>", m.from_name.trim(), m.from_addr)
+            crate::net::mailbox_text(&m.from_name, &m.from_addr)
         };
         let cc = if all {
-            m.to.split(',')
-                .chain(m.cc.split(','))
-                .map(|s| split_address(s).1)
-                .filter(|a| !a.is_empty() && a.to_lowercase() != me && *a != m.from_addr && !to.contains(a.as_str()))
-                .collect::<Vec<_>>()
-                .join(", ")
+            reply_copies(m, &me, &to)
         } else {
             String::new()
         };
         let subj = if m.subject.to_lowercase().starts_with("re:") { m.subject.clone() } else { format!("Re: {}", m.subject) };
         (to, cc, subj)
+    }
+
+    pub(super) fn editing_draft(&self, id: u64) -> bool {
+        self.composers.iter().any(|c| c.draft_id == Some(id))
+    }
+
+    pub(super) fn edit_draft(&mut self, id: u64) -> bool {
+        if let Some(existing) = self.composers.iter().find(|c| c.draft_id == Some(id)) {
+            if !crate::unseen() {
+                let viewport = egui::ViewportId::from_hash_of(("compose", existing.key));
+                self.ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Minimized(false));
+                self.ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
+            }
+            return true;
+        }
+        if self.preview.is_some() || !self.compose_body_ready(id) { return false; }
+        let Some(m) = self.msg(id).filter(|m| m.folder == Folder::Drafts).cloned() else { return false };
+        self.compose_account = m.account;
+        self.open_composer(m.to, m.cc, m.subject, m.body, Some(id), None);
+        let Some(c) = self.composers.last_mut().filter(|c| c.draft_id == Some(id)) else { return false };
+        c.images = m.inline;
+        if m.ai { c.error = Some(t!("compose.window.ai_draft").into_owned()); }
+        true
     }
 
     pub(super) fn apply_actions(&mut self) {
@@ -78,6 +110,10 @@ impl MailApp {
             return;
         }
         let actions = std::mem::take(&mut self.actions);
+        let manual_unread: Vec<_> = actions.iter().filter_map(|a| match a {
+            Action::SetRead(id, false) => Some(*id),
+            _ => None,
+        }).collect();
         for a in actions {
             // an action may have changed messages: look again
             self.touched = true;
@@ -96,7 +132,7 @@ impl MailApp {
                     self.ensure_body(id);
                     self.selected = Some(id);
                     let opened = matches!(a, Action::Select(_));
-                    let was_unread = self.msg(id).map(|m| !m.read).unwrap_or(false);
+                    let was_unread = self.msg(id).is_some_and(|m| !m.read && !m.on_disk && !m.partial);
                     if opened && was_unread {
                         if let Some(m) = self.msg_mut(id) {
                             m.read = true;
@@ -179,7 +215,7 @@ impl MailApp {
                     }
                 }
                 Action::Reply(id, all) => {
-                    self.ensure_body(id);
+                    if !self.compose_body_ready(id) { continue; }
                     if let Some(m) = self.msg(id).cloned() {
                         let (to, cc, subj) = self.reply_heads(&m, all);
                         self.compose_account = m.account;
@@ -187,7 +223,7 @@ impl MailApp {
                     }
                 }
                 Action::Forward(id) => {
-                    self.ensure_body(id);
+                    if !self.compose_body_ready(id) { continue; }
                     if let Some(m) = self.msg(id).cloned() {
                         let orig = Original::from(&m, true);
                         self.compose_account = m.account;
@@ -195,6 +231,9 @@ impl MailApp {
                     }
                 }
                 Action::Delete(id) => {
+                    if self.sending.contains(&id) || self.editing_draft(id) { continue; }
+                    if self.delivery_locked(id) { self.set_status(t!("core.outbox.no_save")); continue; }
+                    let cancelling = self.cancel_delivery(id);
                     // the next message of the list (or the one before, at its end): chosen now, from
                     // the list as it is before the message goes
                     let next = self.neighbour(id);
@@ -203,6 +242,8 @@ impl MailApp {
                         // deleted for good, also on the server
                         self.queue_op(id, |uid| net::Op::Expunge { uid });
                         self.store.messages.retain(|m| m.id != id);
+                        self.store.reply_headers.remove(&id);
+                        self.store.native_sources.remove(&id);
                         self.set_status(t!("ui.actions.deleted_forever"));
                     } else {
                         // also into the server's Trash (Gmail: Kosz)
@@ -215,19 +256,22 @@ impl MailApp {
                             m.folder = Folder::Trash;
                             m.uid = None;
                         }
-                        self.set_status(t!("ui.actions.to_trash"));
+                        if !cancelling { self.set_status(t!("ui.actions.to_trash")); }
                     }
                     if self.selected == Some(id) {
                         self.go_to_neighbour(next);
                     }
                 }
                 Action::Move(id, f) => {
+                    if !self.can_move_mail(id, f) { continue; }
+                    let cancelling = self.cancel_delivery(id);
                     // Out of the bin while the server's answer is on its way (the move into the
                     // bin, or the sync that finds it there): moved here alone, it would stay in the
                     // server's bin and come back with that sync. Otherwise (the move never reached
                     // the server, a message of this computer only) the local move is right.
-                    let waiting = self.watch_due || self.receiving || self.ops_running || !self.pending_ops.is_empty();
-                    if f == Folder::Inbox && waiting && self.can_connect() && self.msg(id).is_some_and(|m| m.folder == Folder::Trash && m.uid.is_none() && self.account_ref(m.account).can_connect()) {
+                    let waiting = (self.watch_due && self.can_connect()) || self.receiving || self.ops_running || !self.pending_ops.is_empty();
+                    if f == Folder::Inbox && self.msg(id).is_some_and(|m| matches!(m.folder, Folder::Trash | Folder::Junk)
+                        && m.uid.is_none() && waiting && self.account_ref(m.account).can_connect()) {
                         self.set_status(t!("ui.actions.restore_wait"));
                         self.watch_due = true;
                         continue;
@@ -255,7 +299,12 @@ impl MailApp {
                         }
                         m.folder = f;
                     }
-                    self.set_status(t!("ui.actions.moved_to", folder = f.name()));
+                    if f == Folder::Inbox && matches!(from, Some(Folder::Trash | Folder::Junk)) && self.pending_ops.len() == queued
+                        && self.msg(id).is_some_and(|m| m.wire_id.is_some() || m.mail_id.is_some() || self.account_ref(m.account).is_configured()) {
+                        self.set_status(t!("ui.actions.restore_local"));
+                    } else if !cancelling {
+                        self.set_status(t!("ui.actions.moved_to", folder = f.name()));
+                    }
                     // moved out of the list: the next one is shown, like after deleting
                     if leaves && self.selected == Some(id) {
                         self.touched = true;
@@ -302,13 +351,15 @@ impl MailApp {
                     self.set_status(t!("ui.actions.marked_read", n = ids.len()));
                 }
                 Action::SetRead(id, r) => {
+                    if r && manual_unread.contains(&id) { continue; }
                     if let Some(m) = self.msg_mut(id) {
                         m.read = r;
                     }
                     if !r {
-                        // marked unread by hand: it stays so while it is on screen
-                        let now = self.clock();
-                        self.read_timer = Some((id, now, true));
+                        if let Some(pending) = self.thread_unfolded.get_mut(&id) { *pending = false; }
+                        if self.selected == Some(id) {
+                            self.read_timer = Some((id, self.clock(), true));
+                        }
                     }
                     self.queue_op(id, move |uid| net::Op::Seen { uid, on: r });
                 }
@@ -321,31 +372,19 @@ impl MailApp {
                     self.queue_op(id, move |uid| net::Op::Flagged { uid, on });
                 }
                 Action::EditDraft(id) => {
-                    self.ensure_body(id);
-                    if let Some(m) = self.msg(id).cloned() {
-                        let pics = m.inline.clone();
-                        self.compose_account = m.account;
-                        self.open_composer(m.to, m.cc, m.subject, m.body, Some(id), None);
-                        if let Some(c) = self.composers.last_mut() {
-                            c.images = pics;
-                            // written by an AI agent: said under the text until it is sent
-                            if m.ai {
-                                c.error = Some(t!("compose.window.ai_draft").into_owned());
-                            }
-                        }
-                    }
+                    self.edit_draft(id);
                 }
                 Action::SendAgain(id) => {
-                    self.ensure_body(id);
+                    if !self.can_send_again(id) || !self.compose_body_ready(id) { continue; }
                     if let Some(m) = self.msg(id).cloned() {
                         // the message as it was sent: its formatted text with pictures, signature and
                         // all, and its attached files
                         let html = (!m.html_path.is_empty())
                             .then(|| std::fs::read_to_string(&m.html_path).ok())
                             .flatten()
-                            .map(|h| crate::compose_view::show_cids(&crate::compose_view::body_of(&h), &m.inline))
+                            .map(|h| super::compose::unverified_html(&crate::compose_view::show_cids(&crate::compose_view::body_of(&h), &m.inline)))
                             // a plain message as it was (its signature is already in the text)
-                            .or_else(|| Some(crate::signature::text_to_html(&m.body)));
+                            .or_else(|| Some(super::compose::plain_editor_content(&m.body)));
                         self.compose_start = html;
                         self.compose_account = m.account;
                         self.open_composer(m.to.clone(), m.cc.clone(), m.subject.clone(), m.body.clone(), None, None);
@@ -354,7 +393,9 @@ impl MailApp {
                             c.images = m.inline.clone();
                             // the text already has its signature: none added when sending
                             c.signature = false;
-                            c.files = m.attachment_files.iter().filter(|f| std::path::Path::new(f).is_file()).cloned().collect();
+                            c.files = m.attachment_files.clone();
+                            c.start_signature = c.signature;
+                            c.start_files.clone_from(&c.files);
                         }
                     }
                 }
@@ -462,13 +503,10 @@ impl MailApp {
                         continue;
                     };
                     // a copy with its real name (the viewer and "Otwórz w programie" use it)
-                    let dir = crate::model::cache_dir().parent().map(|p| p.join("attachments")).unwrap_or_default();
-                    let _ = std::fs::create_dir_all(&dir);
-                    let dest = dir.join(&name);
-                    if std::fs::copy(&src, &dest).is_err() {
+                    let Ok(dest) = copy_for_preview(src.as_ref(), name.as_ref()) else {
                         self.set_status(t!("ui.actions.open_failed"));
                         continue;
-                    }
+                    };
                     let key = self.next_key;
                     self.next_key += 1;
                     self.previews.push(PreviewWin { key, msg: id, index: i, name, path: dest.to_string_lossy().into_owned(), web: None, failed: false, tries: 0, last: None });
@@ -507,11 +545,8 @@ impl MailApp {
                         }
                     } else {
                         // Open a copy with its real name, so the right program opens it.
-                        let dir = crate::model::cache_dir().parent().map(|p| p.join("attachments")).unwrap_or_default();
-                        let _ = std::fs::create_dir_all(&dir);
-                        let dest = dir.join(&name);
-                        match std::fs::copy(&src, &dest) {
-                            Ok(_) => open_with_windows(&dest),
+                        match copy_for_preview(src.as_ref(), name.as_ref()) {
+                            Ok(dest) => open_with_windows(&dest),
                             Err(e) => self.set_status(t!("ui.actions.open_failed_e", e = e)),
                         }
                     }

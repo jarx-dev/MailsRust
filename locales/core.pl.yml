@@ -1,8 +1,24 @@
 core:
+  outbox:
+    no_save: "Nie można teraz zapisać wiadomości. Pozostaw edytor otwarty."
+    unsaved: "Nie zapisano zmian. Wysyłka wstrzymana. Zwolnij miejsce i ponów zapis lub skopiuj treść przed wyjściem. Po awarii sprawdź kolejkę."
+    quit_unsaved: "Zakończ bez zapisu"
+    retry_save: "Ponów zapis"
+    cancelled: "Usunięto z kolejki wysyłki"
+    retry_later: "Połączenie nie powiodło się. Kolejna próba za minutę."
+    cancel: "Cofnij wysyłkę"
+    at: "Wysyłka %{time}"
+    review: "Wysyłka niepotwierdzona. Sprawdź Wysłane przed ponownym wysłaniem."
+    failed: "Nie wysłano wiadomości."
+    error: "Wysyłka nie powiodła się — %{error}"
+    unreadable: "Nie można odczytać całej wiadomości lub pliku."
+    undo: "Przenieś do szkiców"
+    retry: "Ponów wysyłkę"
   app:
     show_calendar: "Pokaż kalendarz"
-    save_failed: "Zapisywanie poczty na dysku nie powiodło się (%{e}). Zmiany od teraz nie są zapisywane: skopiuj pisany szkic i uruchom Pocztę ponownie"
+    save_failed: "Nie udało się zapisać poczty (%{e}). Ponów zapis przed zamknięciem Poczty."
   sync:
+    incomplete: "Nie udało się odczytać całej skrzynki. W tej sesji zmiany nie będą zapisywane."
     already_open: "Poczta jest już otwarta w innym oknie — zamknij to okno"
     ai_draft: "AI przygotowało szkic — znajdziesz go w Szkicach"
     toast_head:

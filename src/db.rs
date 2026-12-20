@@ -4,7 +4,7 @@
 //! so it stays quick with tens of thousands of messages offline.
 
 use crate::model::{Message, Store};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
@@ -16,6 +16,157 @@ const PICTURES_HIDDEN: &str = "pictures_hidden";
 /// Set in META once saved mail with nothing to show (no text, formatting or files) is marked to be
 /// fetched again: a picture placed between the texts without an id was dropped before (Apple Mail).
 const BLANK_REFETCH: &str = "blank_refetch";
+
+#[test]
+fn outbox_recovery_refuses_a_rolled_back_body() {
+    let path = std::env::temp_dir().join(format!("poczta-{}.redb", getrandom::u64().unwrap()));
+    let backup = path.with_extension("backup");
+    let mut store = Store::empty();
+    let mut m = Message::blank();
+    m.id = 42;
+    m.body = "Previous draft".into();
+    store.messages.push(m);
+    let mut db = Db::open_at(path.clone()).unwrap();
+    db.save(&mut store, true, Some(42)).unwrap();
+    let previous = db.recovery[0];
+    drop(db);
+    std::fs::copy(&path, &backup).unwrap();
+    let mut db = Db::open_at(path.clone()).unwrap();
+    store.messages[0].body = "Edited draft".into();
+    db.save(&mut store, true, None).unwrap();
+    let expected = db.recovery;
+    drop(db);
+    let ambiguous = [previous, expected[0]];
+    assert_eq!(Db::reopen(path.clone(), ambiguous).unwrap().reader().text(42).as_deref(), Some("Edited draft"));
+    assert!(Db::reopen(backup.clone(), expected).is_err());
+    assert_eq!(Db::reopen(backup.clone(), ambiguous).unwrap().reader().text(42).as_deref(), Some("Previous draft"));
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(backup).unwrap();
+}
+
+#[test]
+fn outbox_incomplete_mailbox_keeps_readable_texts() {
+    let file = std::env::temp_dir().join(format!("poczta-{}.redb", getrandom::u64().unwrap()));
+    let mut db = Db::open_at(file.clone()).unwrap();
+    let mut store = Store::empty();
+    for id in 1..=3 {
+        let mut m = Message::blank();
+        m.id = id;
+        m.body = format!("Body {id}");
+        store.messages.push(m);
+    }
+    db.save(&mut store, true, None).unwrap();
+    let tx = db.db.begin_write().unwrap();
+    tx.open_table(MESSAGES).unwrap().insert(2, &b"bad"[..]).unwrap();
+    tx.commit().unwrap();
+    let loaded = db.load().unwrap();
+    assert!(!db.all_rows_loaded(loaded.messages.len()));
+    assert_eq!(loaded.messages.len(), 2);
+    for id in [1, 3] { assert_eq!(db.text(id).unwrap(), format!("Body {id}")); }
+    drop(db);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn outbox_resume_permission_expires_even_after_a_downgrade() {
+    let file = std::env::temp_dir().join(format!("poczta-{}.redb", getrandom::u64().unwrap()));
+    let mut db = Db::open_at(file.clone()).unwrap();
+    db.allow_resume().unwrap();
+    let mut store = Store::empty();
+    db.begin_session(&mut store).unwrap();
+    store.deliveries.insert(2, crate::model::Delivery::Waiting(42));
+    db.begin_session(&mut store).unwrap();
+    assert_eq!(store.deliveries[&2], crate::model::Delivery::Review);
+    drop(db);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn outbox_reopens_with_its_body_and_never_implicitly_retries_unknown_mail() {
+    use crate::model::{Delivery, Folder};
+    let file = std::env::temp_dir().join(format!("poczta-{}.redb", getrandom::u64().unwrap()));
+    {
+        let initial = Db::open_at(file.clone()).unwrap().recovery;
+        let mut db = Db::reopen(file.clone(), initial).unwrap();
+        let mut store = Store::empty();
+        for id in 1..=3 {
+            let mut m = Message::blank();
+            m.id = id;
+            m.folder = Folder::Outbox;
+            m.body = format!("Body {id}");
+            store.messages.push(m);
+        }
+        store.deliveries.insert(1, Delivery::Waiting(1234));
+        store.deliveries.insert(2, Delivery::Review);
+        store.native_sources.insert(1, crate::model::NativeDraft { markup: Some("**word**".into()), signature: false, boundary: 8, quote: None });
+        db.save(&mut store, true, None).unwrap();
+        {
+            let r = db.db.begin_read().unwrap();
+            let rows = r.open_table(MESSAGES).unwrap();
+            for id in [1, 2] {
+                let raw: Message = serde_json::from_slice(rows.get(id).unwrap().unwrap().value()).unwrap();
+                assert_eq!(raw.folder, Folder::Drafts);
+            }
+            assert!(db.newest(3).unwrap().messages.iter().all(|m| m.folder == Folder::Outbox));
+        }
+        db.allow_resume().unwrap();
+    }
+    {
+        let mut db = Db::open_at(file.clone()).unwrap();
+        let mut store = db.load().unwrap();
+        db.begin_session(&mut store).unwrap();
+        assert_eq!(store.deliveries[&1], Delivery::Waiting(1234));
+        assert_eq!(store.deliveries[&2], Delivery::Review);
+        assert_eq!(store.deliveries[&3], Delivery::Review);
+        let r = db.db.begin_read().unwrap();
+        let rows = r.open_table(MESSAGES).unwrap();
+        let raw: Message = serde_json::from_slice(rows.get(3).unwrap().unwrap().value()).unwrap();
+        assert_eq!(raw.folder, Folder::Drafts);
+        assert_eq!(db.newest(3).unwrap().deliveries[&3], Delivery::Review);
+        assert!(store.messages.iter().all(|m| m.folder == Folder::Outbox));
+        assert_eq!(store.native_sources[&1].markup.as_deref(), Some("**word**"));
+        assert_eq!(store.native_sources[&1].boundary, 8);
+        assert_eq!(db.reader().text(1).as_deref(), Some("Body 1"));
+    }
+    // Crash during an undo: the database still holds Waiting, but the one-shot
+    // permission was consumed before the user could cancel.
+    {
+        let mut db = Db::open_at(file.clone()).unwrap();
+        let mut store = db.load().unwrap();
+        db.begin_session(&mut store).unwrap();
+        assert_eq!(store.deliveries[&1], Delivery::Review);
+        // A retry after a failed session start must consume even a surviving
+        // clean-exit marker before making local cancellation available.
+        db.allow_resume().unwrap();
+        let expected = db.recovery;
+        drop(db);
+        drop(Db::reopen(file.clone(), expected).unwrap());
+        let mut db = Db::open_at(file.clone()).unwrap();
+        let mut store = db.load().unwrap();
+        db.begin_session(&mut store).unwrap();
+        assert_eq!(store.deliveries[&1], Delivery::Review);
+        assert_eq!(db.reader().text(1).as_deref(), Some("Body 1"));
+        // Keep the live undo across a reopen, including its on-disk body.
+        store.messages.iter_mut().find(|m| m.id == 1).unwrap().folder = Folder::Drafts;
+        store.deliveries.remove(&1);
+        let expected = db.recovery;
+        drop(db);
+        let mut recovered = Db::reopen(file.clone(), expected).unwrap();
+        recovered.save(&mut store, true, None).unwrap();
+        drop(recovered);
+        let mut db = Db::open_at(file.clone()).unwrap();
+        let restored = db.load().unwrap();
+        assert!(!restored.deliveries.contains_key(&1));
+        assert_eq!(restored.messages.iter().find(|m| m.id == 1).unwrap().folder, Folder::Drafts);
+        assert_eq!(db.reader().text(1).as_deref(), Some("Body 1"));
+        let write = db.db.begin_write().unwrap();
+        write.open_table(META).unwrap().insert("store", b"broken".as_slice()).unwrap();
+        write.commit().unwrap();
+        assert!(db.load().is_none());
+        assert!(!db.is_empty().unwrap());
+    }
+    std::fs::remove_file(file).unwrap();
+}
 
 /// Reads message texts from the database, from any thread (the texts stay on disk until
 /// a message is opened, and the search reads them from here in the background). It doesn't keep
@@ -40,6 +191,9 @@ impl TextReader {
 }
 
 pub struct Db {
+    /// Only the last confirmed or in-flight transaction can match the live mailbox.
+    pub recovery: [u64; 2],
+    pub session_failed: bool,
     db: std::sync::Arc<Database>,
     /// What is already in the file, to write only changes: message id → fingerprint.
     saved_rows: HashMap<u64, u64>,
@@ -85,7 +239,7 @@ fn row_key(m: &Message) -> u64 {
     let mut h = Quick::default();
     (m.id, m.folder, m.account, &m.from_name, &m.from_addr, &m.to, &m.cc, &m.subject, m.date, m.read, m.flagged).hash(&mut h);
     (&m.attachments, m.sample, &m.html_path, &m.inline, &m.attachment_files, &m.labels, m.uid, &m.body_path, m.partial).hash(&mut h);
-    (&m.snippet, m.ai, m.ai_editable, &m.auth).hash(&mut h);
+    (&m.snippet, m.ai, m.ai_editable, &m.auth, m.wire_id, m.mail_id).hash(&mut h);
     h.finish()
 }
 
@@ -107,12 +261,45 @@ pub fn path() -> std::path::PathBuf {
     dir.join("mail.redb")
 }
 
+// Older clients submit every Outbox row during sync. Keep managed mail inert
+// for them. Only a client reading the delivery metadata can resume a timer.
+fn encode_row(m: &Message, managed: bool) -> serde_json::Result<Vec<u8>> {
+    if managed && m.folder == crate::model::Folder::Outbox {
+        let mut draft = m.clone();
+        draft.folder = crate::model::Folder::Drafts;
+        serde_json::to_vec(&draft)
+    } else {
+        serde_json::to_vec(m)
+    }
+}
+
+fn restore_folder(m: &mut Message, store: &Store) {
+    if m.folder == crate::model::Folder::Drafts && store.deliveries.contains_key(&m.id) {
+        m.folder = crate::model::Folder::Outbox;
+    }
+}
+
 impl Db {
     pub fn open() -> Result<Db, String> {
+        Self::open_at(path())
+    }
+
+    fn open_at(file: std::path::PathBuf) -> Result<Db, String> {
+        Self::open_checked(file, None)
+    }
+
+    fn open_checked(file: std::path::PathBuf, expected: Option<[u64; 2]>) -> Result<Db, String> {
         let t = std::time::Instant::now();
         // a small cache: the mailbox is read once into the app, and Windows keeps the file cached
         // anyway (the default cache would hold a second copy of the whole mailbox in memory)
-        let db = Database::builder().set_cache_size(8 * 1024 * 1024).create(path()).map_err(|e| e.to_string())?;
+        let mut builder = Database::builder();
+        builder.set_cache_size(8 * 1024 * 1024);
+        let db = if expected.is_some() { builder.open(file) } else { builder.create(file) }.map_err(|e| e.to_string())?;
+        if let Some(ids) = expected {
+            if !Self::generation(&db)?.is_some_and(|id| ids.contains(&id)) {
+                return Err("Mailbox changed during recovery. Restart required.".into());
+            }
+        }
         crate::diag::took("  database: file opened", t, "");
         // make sure the tables exist; a write (and its wait for the disk) only the very first time
         let ready = db
@@ -143,7 +330,24 @@ impl Db {
             }
             w.commit().map_err(|e| e.to_string())?;
         }
-        Ok(Db { db: std::sync::Arc::new(db), saved_rows: HashMap::new(), saved_texts: HashMap::new(), saved_meta: 0, pictures_hidden: Default::default() })
+        let generation = match Self::generation(&db)? {
+            Some(id) => id,
+            None => {
+                let id = getrandom::u64().map_err(|e| e.to_string())?;
+                let w = db.begin_write().map_err(|e| e.to_string())?;
+                w.open_table(META).map_err(|e| e.to_string())?.insert("generation", id.to_le_bytes().as_slice()).map_err(|e| e.to_string())?;
+                w.commit().map_err(|e| e.to_string())?;
+                id
+            }
+        };
+        Ok(Db { recovery: [generation; 2], session_failed: false, db: std::sync::Arc::new(db), saved_rows: HashMap::new(), saved_texts: HashMap::new(), saved_meta: 0, pictures_hidden: Default::default() })
+    }
+
+    fn generation(db: &Database) -> Result<Option<u64>, String> {
+        let r = db.begin_read().map_err(|e| e.to_string())?;
+        let meta = r.open_table(META).map_err(|e| e.to_string())?;
+        let bytes = meta.get("generation").map_err(|e| e.to_string())?;
+        bytes.map(|b| b.value().try_into().map(u64::from_le_bytes).map_err(|_| "Invalid mailbox generation".to_string())).transpose()
     }
 
     /// Mail moved over from the older single-file storage was read by the older rules: `load`'s
@@ -167,7 +371,10 @@ impl Db {
         let rows = r.open_table(MESSAGES).ok()?;
         let mut messages: Vec<Message> = rows.iter().ok()?.rev().take(n).flatten().filter_map(|(_, v)| serde_json::from_slice::<Message>(v.value()).ok()).collect();
         messages.reverse();
-        messages.iter_mut().for_each(|m| m.on_disk = true);
+        for m in &mut messages {
+            restore_folder(m, &store);
+            m.on_disk = true;
+        }
         store.messages = messages;
         Some(store)
     }
@@ -263,8 +470,20 @@ impl Db {
             self.saved_texts.reserve(n);
             let mut fresh: Vec<usize> = Vec::new();
             for slice in slices {
-                for (id, m, rk, hidden) in slice {
-                    if rk == 0 {
+                for (id, mut m, mut rk, hidden) in slice {
+                    let legacy_outbox = m.folder == crate::model::Folder::Outbox;
+                    if m.folder == crate::model::Folder::Drafts {
+                        restore_folder(&mut m, &store);
+                        if rk != 0 && m.folder == crate::model::Folder::Outbox { rk = row_key(&m); }
+                    }
+                    // Pre-queue versions could have been interrupted after SMTP accepted the message.
+                    if m.folder == crate::model::Folder::Outbox {
+                        store.deliveries.entry(id).or_insert(crate::model::Delivery::Review);
+                    }
+                    if legacy_outbox {
+                        // Only the normal save transaction writes both the inert row and Review.
+                        rk = 0;
+                    } else if rk == 0 {
                         fresh.push(messages.len());
                     }
                     if hidden == 1 {
@@ -283,7 +502,7 @@ impl Db {
                     if let Ok(mut rows) = w.open_table(MESSAGES) {
                         for &i in &fresh {
                             let m: &Message = &messages[i];
-                            if let Ok(row) = serde_json::to_vec(m) {
+                            if let Ok(row) = encode_row(m, store.deliveries.contains_key(&m.id)) {
                                 if rows.insert(m.id, row.as_slice()).is_ok() {
                                     written.push((m.id, row_key(m)));
                                 }
@@ -325,6 +544,61 @@ impl Db {
     /// A reader of message texts for other threads.
     pub fn reader(&self) -> TextReader {
         TextReader(std::sync::Arc::downgrade(&self.db))
+    }
+
+    /// Only a clean exit may authorize the next process to resume timers.
+    pub fn allow_resume(&self) -> Result<(), redb::Error> {
+        let w = self.db.begin_write()?;
+        w.open_table(META)?.insert("resume_queue", &[1u8][..])?;
+        w.commit()?;
+        Ok(())
+    }
+
+    pub fn begin_session(&mut self, store: &mut Store) -> Result<(), String> {
+        use crate::model::Delivery;
+        let clean = self.consume_resume().map_err(|e| e.to_string())?;
+        if !clean {
+            for state in store.deliveries.values_mut() {
+                if matches!(state, Delivery::Waiting(_)) { *state = Delivery::Review; }
+            }
+        }
+        if store.deliveries.keys().any(|id| self.saved_rows.get(id) == Some(&0)) {
+            self.save(store, true, None)?;
+        }
+        Ok(())
+    }
+
+    fn consume_resume(&self) -> Result<bool, redb::Error> {
+        // A downgrade can erase delivery metadata without clearing the authorization.
+        if self.db.begin_read()?.open_table(META)?.get("resume_queue")?.is_none() {
+            return Ok(false);
+        }
+        let w = self.db.begin_write()?;
+        let clean = w.open_table(META)?.remove("resume_queue")?.is_some();
+        w.commit()?;
+        Ok(clean)
+    }
+
+    /// Rebuild the change detector from what actually reached disk, even when
+    /// the failed commit returned an ambiguous result. Keep the live Store.
+    pub fn reopen(file: std::path::PathBuf, expected: [u64; 2]) -> Result<Self, String> {
+        if !file.is_file() { return Err("Missing mail database".into()); }
+        let mut db = Self::open_checked(file, Some(expected))?;
+        if db.is_empty().map_err(|e| e.to_string())? { return Ok(db); }
+        let mut saved = db.load().ok_or("Cannot reload mailbox")?;
+        if !db.all_rows_loaded(saved.messages.len()) { return Err("Incomplete mailbox".into()); }
+        db.begin_session(&mut saved)?;
+        Ok(db)
+    }
+
+    pub fn is_empty(&self) -> Result<bool, redb::Error> {
+        let r = self.db.begin_read()?;
+        Ok(r.open_table(META)?.get("store")?.is_none() && r.open_table(MESSAGES)?.is_empty()?
+            && r.open_table(TEXTS)?.is_empty()?)
+    }
+
+    pub fn all_rows_loaded(&self, count: usize) -> bool {
+        self.db.begin_read().ok().and_then(|r| r.open_table(MESSAGES).ok()?.len().ok()) == Some(count as u64)
     }
 
     /// Closes the file properly (waiting up to a second for reads still running on other
@@ -413,16 +687,18 @@ impl Db {
             }
             return Ok(());
         }
+        let generation = getrandom::u64().map_err(|e| e.to_string())?;
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut rows = w.open_table(MESSAGES).map_err(|e| e.to_string())?;
             let mut texts = w.open_table(TEXTS).map_err(|e| e.to_string())?;
             let mut meta = w.open_table(META).map_err(|e| e.to_string())?;
+            meta.insert("generation", generation.to_le_bytes().as_slice()).map_err(|e| e.to_string())?;
             for (i, _) in &rows_changed {
                 let m = &mut store.messages[*i];
                 // the text goes to its own table, the rest of the message to another
                 let body = std::mem::take(&mut m.body);
-                let row = serde_json::to_vec(&*m).map_err(|e| e.to_string());
+                let row = encode_row(m, store.deliveries.contains_key(&m.id)).map_err(|e| e.to_string());
                 m.body = body;
                 let row = row?;
                 rows.insert(m.id, row.as_slice()).map_err(|e| e.to_string())?;
@@ -447,7 +723,9 @@ impl Db {
                 meta.insert("store", bytes.as_slice()).map_err(|e| e.to_string())?;
             }
         }
+        self.recovery[1] = generation;
         w.commit().map_err(|e| e.to_string())?;
+        self.recovery[0] = generation;
         // Only now is it in the file: until the commit, a failed write leaves these as they were,
         // so the next save writes the same again (and no text leaves memory unsaved).
         for (i, f) in &rows_changed {
@@ -462,7 +740,7 @@ impl Db {
         }
         self.saved_meta = meta_f;
         // texts now safely in the database go back to disk (only the open one stays)
-        for m in store.messages.iter_mut() {
+        for m in store.messages.iter_mut().take(look) {
             if !m.on_disk && !m.body.is_empty() && Some(m.id) != keep && self.saved_texts.get(&m.id) == Some(&text_key(&m.body)) {
                 m.body = String::new();
                 m.on_disk = true;

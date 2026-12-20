@@ -1,8 +1,24 @@
 core:
+  outbox:
+    no_save: "Cannot save the message now. Keep the editor open."
+    unsaved: "Changes were not saved. Sending is paused. Free up space and retry, or copy your text before quitting. Check the queue after an interruption."
+    quit_unsaved: "Quit without saving"
+    retry_save: "Retry save"
+    cancelled: "Removed from the send queue"
+    retry_later: "Connection failed. Retrying in a minute."
+    cancel: "Undo send"
+    at: "Sending %{time}"
+    review: "Delivery unconfirmed. Check Sent before resending."
+    failed: "Message was not sent."
+    error: "Sending failed — %{error}"
+    unreadable: "Could not read the entire message or file."
+    undo: "Move to drafts"
+    retry: "Retry sending"
   app:
     show_calendar: "Show calendar"
-    save_failed: "Saving the mail to disk failed (%{e}). Changes from now on are not saved: copy any draft you are writing and start Poczta again"
+    save_failed: "Could not save mail (%{e}). Retry saving before closing Poczta."
   sync:
+    incomplete: "Part of the mailbox could not be read. Changes will not be saved in this session."
     already_open: "Poczta is already open in another window — close this window"
     ai_draft: "AI prepared a draft — you'll find it in Drafts"
     toast_head:

@@ -438,20 +438,13 @@ fn create_draft(env: &Env, args: &Value) -> Result<String, String> {
         return Err("In a reply Poczta sets the recipients and the subject itself. To write to someone else, create a new draft without `reply_to`.".into());
     }
     if reply_to.is_none() {
-        if to.is_empty() {
+        if crate::net::recipient_mailboxes(&to)?.is_empty() {
             return Err("A new email needs `to`.".into());
         }
-        if let Some(bad) = to.split(',').chain(cc.split(',')).map(str::trim).filter(|a| !a.is_empty()).find(|a| !a.contains('@')) {
-            return Err(format!("Not an email address: {bad}"));
-        }
+        crate::net::recipient_mailboxes(&cc)?;
     }
-    let (tx, rx) = channel();
-    let draft = Draft { reply_to, to, cc, subject, body, reply_all: args["reply_all"].as_bool().unwrap_or(false), from: text("from"), replace, done: Some(tx) };
-    env.drafts.send(draft).map_err(|_| "Poczta is closing.".to_string())?;
-    if let Some(c) = &env.ctx {
-        c.request_repaint();
-    }
-    let said = rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "Poczta did not answer in time; check Drafts before trying again.".to_string())?;
+    let draft = Draft { reply_to, to, cc, subject, body, reply_all: args["reply_all"].as_bool().unwrap_or(false), from: text("from"), replace, done: None };
+    let said = env.save_draft(draft);
     if said.is_ok() {
         crate::diag::log("agents: draft saved");
     }

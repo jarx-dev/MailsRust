@@ -26,7 +26,7 @@ fn between(m: &Message, addr: &str) -> bool {
     }
     // (a quick look without copying the text first: most of what you sent went to others)
     m.to.as_bytes().windows(addr.len()).any(|w| w.eq_ignore_ascii_case(addr.as_bytes()))
-        && m.to.split(',').any(|p| split_address(p).1.trim().eq_ignore_ascii_case(addr))
+        && crate::model::people_in(&m.to).iter().any(|(_, a)| a.eq_ignore_ascii_case(addr))
 }
 
 impl MailApp {
@@ -57,7 +57,7 @@ impl MailApp {
         }
         let me = self.my_addrs();
         let people = std::iter::once((m.from_name.clone(), m.from_addr.clone()))
-            .chain(m.to.split(',').filter(|p| !p.trim().is_empty()).map(split_address));
+            .chain(crate::model::people_in(&m.to));
         let found = people.map(|(n, a)| (n, a.trim().to_string())).find(|(_, a)| a.contains('@') && !me.contains(&a.to_lowercase()));
         let (name, addr) = found.unwrap_or_default();
         if !addr.eq_ignore_ascii_case(&self.hist_addr) {

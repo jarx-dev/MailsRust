@@ -80,6 +80,11 @@ Format as you type, without reaching for a toolbar.
 - **Markdown as you type:** `**bold**`, `*italic*`, `` `code` ``, lists and headings turn into
   formatting on the spot, and the message goes out as ordinary HTML.
 - **@mentions:** type **@** and a name to pick someone from your address book; they are added to "To".
+- **Templates** open with **Ctrl+Shift+T**. Save one for a specific account or use fields such as `{first_name}`, `{my_name}` and `{date}`. Set your domains here to get a warning before sending outside them.
+- **Undo send** moves the message back to Drafts within ten seconds. You can also schedule a local send time. If Poczta is closed at that time, it tries when you next open it. After an interrupted shutdown, check Outbox and Sent before sending again. AI rewriting is disabled for reopened drafts to keep quoted mail private.
+- **Attachments** are copied locally when you save a draft or queue a message. To send a newer version, replace the attachment in the editor.
+- **Delivery unconfirmed** means the server may already have accepted the message. Check Sent before trying again. This also applies to messages left in Outbox by older versions of Poczta.
+- If you return to an older version, queued messages may appear in Drafts and lose their schedule. Check Sent before scheduling them again.
 - Inline images and per-account signatures. Sign in with Google to sync your Gmail signature, or use password sign-in to import a signature marked by another mail app in recent sent mail. In account settings you can also paste a formatted signature or HTML code, edit it like a message and embed a photo. Saving a custom signature turns off automatic signature sync.
 
 ### Invitations, calendar and Google Chat

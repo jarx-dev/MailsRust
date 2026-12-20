@@ -215,6 +215,45 @@ pub struct Env {
     pub(crate) key_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
+impl Env {
+    pub(crate) fn save_draft(&self, mut draft: Draft) -> Result<String, String> {
+        let (tx, rx) = channel();
+        draft.done = Some(tx);
+        self.drafts.send(draft).map_err(|_| "Poczta is closing.".to_owned())?;
+        if let Some(ctx) = &self.ctx { ctx.request_repaint(); }
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|_| "Poczta did not answer in time; check Drafts before trying again.".to_owned())?
+    }
+}
+
+#[test]
+fn draft_receipt_revokes_only_the_changed_message() {
+    let hub = Hub::new(None);
+    let mut m = Message::blank();
+    for (id, token) in [(1, "a"), (1, "b"), (2, "c")] {
+        m.id = id;
+        hub.put(token, Shared::of(&m));
+    }
+    hub.revoke_message(1);
+    let shares = hub.env.shares.lock().unwrap();
+    assert_eq!(shares.len(), 1);
+    assert!(shares.contains_key("c"));
+}
+
+#[test]
+fn draft_receipt_requires_a_successful_commit() {
+    let hub = Hub::new(None);
+    for result in [Ok("saved".to_string()), Err("not saved".to_string())] {
+        let env = hub.env.clone();
+        let worker = std::thread::spawn(move || env.save_draft(Draft::reply(1, "reply".into())));
+        let draft = hub.drafts.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        draft.done.unwrap().send(result.clone()).unwrap();
+        assert_eq!(worker.join().unwrap(), result);
+    }
+    drop(hub.drafts);
+    assert!(hub.env.save_draft(Draft::reply(1, "reply".into())).is_err());
+}
+
 /// The sharing server and the emails it serves.
 pub struct Hub {
     env: Env,
@@ -328,6 +367,12 @@ impl Hub {
             for s in map.values_mut().filter(|s| s.id == m.id) {
                 *s = Shared::of(m);
             }
+        }
+    }
+
+    pub fn revoke_message(&self, id: u64) {
+        if let Ok(mut shares) = self.env.shares.lock() {
+            shares.retain(|_, message| message.id != id);
         }
     }
 
@@ -560,9 +605,8 @@ fn handle(mut conn: TcpStream, env: &Env) -> std::io::Result<()> {
             if draft.is_empty() {
                 return respond(&mut conn, "400 Bad Request", text, "", "Pusty szkic — wyślij treść odpowiedzi (Markdown).\n".as_bytes());
             }
-            let _ = env.drafts.send(Draft::reply(shared.id, draft));
-            if let Some(c) = &env.ctx {
-                c.request_repaint();
+            if env.save_draft(Draft::reply(shared.id, draft)).is_err() {
+                return respond(&mut conn, "503 Service Unavailable", text, "", "Brak potwierdzenia zapisu. Sprawdź Szkice przed ponowną próbą.\n".as_bytes());
             }
             crate::diag::log("copy for AI: a reply draft arrived");
             respond(&mut conn, "201 Created", text, "", "Szkic odpowiedzi zapisany w aplikacji (folder Szkice). Nic nie zostało wysłane.\n".as_bytes())
@@ -697,13 +741,17 @@ fn address(name: &str, addr: &str) -> String {
     }
 }
 
+#[test]
+fn address_list_keeps_quoted_names_and_semicolon_recipients() {
+    let exported = address_list(r#""Doe, Jane" <j@example.org>; a@example.org"#);
+    let list = crate::net::recipient_mailboxes(&exported).unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].name.as_deref(), Some("Doe, Jane"));
+}
+
 fn address_list(list: &str) -> String {
-    list.split(',')
-        .filter(|p| !p.trim().is_empty())
-        .map(|p| {
-            let (n, a) = crate::model::split_address(p);
-            address(&n, &a)
-        })
+    crate::model::people_in(list).into_iter()
+        .map(|(n, a)| address(&n, &a))
         .collect::<Vec<_>>()
         .join(", ")
 }

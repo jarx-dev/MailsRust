@@ -1,6 +1,6 @@
 use crate::calendar::{self, CalAction, CalView, EditorResult, EventEditor};
-use crate::model::{split_address, Event, Folder, Message, Store};
-use crate::net::{self, NetResult, Outgoing};
+use crate::model::{Event, Folder, Message, Store};
+use crate::net::{self, NetResult};
 use crate::i18n;
 use crate::html;
 use crate::theme::*;
@@ -27,6 +27,7 @@ mod sidebar;
 use sidebar::*;
 
 mod sync;
+mod outbox;
 pub use sync::{start_loading, Loading};
 
 mod actions;
@@ -215,6 +216,33 @@ fn safe_name(name: &str) -> String {
     if s.is_empty() { t!("misc.chat.attachment").into_owned() } else { s }
 }
 
+fn copy_for_preview(path: &std::path::Path, name: &std::ffi::OsStr) -> std::io::Result<std::path::PathBuf> {
+    let token = getrandom::u64().map_err(|e| std::io::Error::other(e.to_string()))?;
+    let root = crate::model::cache_dir().join("attachment-preview");
+    std::fs::create_dir_all(&root)?;
+    let dir = root.join(format!("{token:016x}"));
+    std::fs::create_dir(&dir)?;
+    let copy = dir.join(name);
+    std::fs::copy(path, &copy)?;
+    let mut permissions = copy.metadata()?.permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&copy, permissions)?;
+    Ok(copy)
+}
+
+#[test]
+fn same_named_previews_keep_separate_bytes() {
+    let preview = |data: &[u8]| {
+        let file = crate::model::cache_put_checked(data, "pdf").unwrap();
+        copy_for_preview(file.as_ref(), "invoice.pdf".as_ref()).unwrap()
+    };
+    let first = preview(b"first invoice");
+    assert!(first.metadata().unwrap().permissions().readonly());
+    let second = preview(b"second invoice");
+    assert_eq!(std::fs::read(first).unwrap(), b"first invoice");
+    assert_eq!(std::fs::read(second).unwrap(), b"second invoice");
+}
+
 /// Opens a file or folder with the program Windows uses for it (no shell in between).
 fn open_with_windows(path: &std::path::Path) {
     let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
@@ -242,7 +270,8 @@ pub struct MailApp {
     thread_open: Option<u64>,
     /// earlier messages of the conversation unfolded in place, and whether the open message
     /// itself is folded to one line (both for `thread_for`)
-    thread_unfolded: std::collections::HashSet<u64>,
+    // Each expansion requests at most one read mark, once its body becomes visible.
+    thread_unfolded: std::collections::HashMap<u64, bool>,
     main_folded: bool,
     thread_for: Option<u64>,
     show_side: bool,
@@ -288,6 +317,7 @@ pub struct MailApp {
     contacts_sig: (usize, u64),
     next_key: u64,
     account_open: bool,
+    account_edit: Option<crate::model::Account>,
     /// the windows with the AI settings and with the Google Calendar
     ai_open: bool,
     /// the autoresponder window (☰), and its state while open
@@ -370,12 +400,13 @@ pub struct MailApp {
     label_filter: String,
     tags_open: bool,
     /// changes to make on the servers: (account, change)
-    pending_ops: Vec<(u32, net::Op)>,
+    pending_ops: Vec<(u32, net::FolderOp)>,
     /// accounts whose sync has not finished yet
     receiving_left: usize,
     /// the message in the reading pane: (which, since when, already dealt with) — after 3 seconds
     /// on screen it counts as read
     read_timer: Option<(u64, f64, bool)>,
+    pub(super) read_painted: Option<u64>,
     /// test: going through messages one after another (how many shown, when the last one was)
     nav_test: Option<(usize, f64)>,
     /// the account whose folders are shown (0: the main one)
@@ -486,6 +517,16 @@ pub struct MailApp {
     watch_due: bool,
     /// messages of the outbox handed to the server and not answered yet (never sent twice)
     sending: HashSet<u64>,
+    awaiting_commit: Vec<(u64, crate::model::Delivery)>,
+    draft_receipts: Vec<(Sender<Result<String, String>>, String)>,
+    unreadable_bodies: HashSet<u64>,
+    pending_saves: HashSet<u64>,
+    undo_after_save: HashSet<u64>,
+    undo_deadlines: HashMap<u64, std::time::Instant>,
+    pending_cancellations: HashSet<u64>,
+    queue_save_error: bool,
+    recovery_versions: Option<[u64; 2]>,
+    reopening: Option<Receiver<Result<crate::db::Db, String>>>,
     /// Google Calendar: its addresses, the reading on its way, when it was read, what came of it
     gcal_text: String,
     gcal_loaded: bool,
@@ -626,6 +667,7 @@ impl MailApp {
             book_said: None,
             next_key: 1,
             account_open: false,
+            account_edit: None,
             ai_open: false,
             auto_open: false,
             auto_ui: None,
@@ -688,6 +730,7 @@ impl MailApp {
             pending_ops: vec![],
             receiving_left: 0,
             read_timer: None,
+            read_painted: None,
             nav_test: None,
             view_account: 0,
             compose_account: 0,
@@ -736,6 +779,16 @@ impl MailApp {
             watch: Vec::new(),
             watch_due: false,
             sending: HashSet::new(),
+            awaiting_commit: vec![],
+            draft_receipts: vec![],
+            unreadable_bodies: HashSet::new(),
+            pending_saves: HashSet::new(),
+            undo_after_save: HashSet::new(),
+            undo_deadlines: HashMap::new(),
+            pending_cancellations: HashSet::new(),
+            queue_save_error: false,
+            recovery_versions: None,
+            reopening: None,
             gcal_text: String::new(),
             gcal_loaded: false,
             gcal_rx: None,
@@ -1232,7 +1285,7 @@ tel.: 600-100-200".into();
                 }
                 // the newest earlier one unfolded, as after a click
                 if let Some(last) = app.store.messages.last() {
-                    app.thread_unfolded.insert(last.id);
+                    app.thread_unfolded.insert(last.id, false);
                     app.thread_for = Some(first.id);
                     app.main_folded = std::env::var("POCZTA_FOLD_MAIN").is_ok();
                 }
@@ -1292,6 +1345,15 @@ tel.: 600-100-200".into();
             a.google_hd = Some("example.com".into());
             a.oauth_scopes = "https://mail.google.com/ openid email profile".into();
         }
+        if app.shot.is_some() && start == "outbox" {
+            if let Some(m) = app.store.messages.iter_mut().find(|m| m.folder == Folder::Sent) {
+                m.folder = Folder::Outbox;
+                app.store.deliveries.insert(m.id, crate::model::Delivery::Waiting(chrono::Utc::now().timestamp_millis() + 60_000));
+                app.selected = Some(m.id);
+                app.view = MailView::Folder(Folder::Outbox);
+                app.touched = true;
+            }
+        }
         if app.selected.is_none() {
             app.selected = app.visible_ids().first().copied();
         }
@@ -1345,14 +1407,42 @@ tel.: 600-100-200".into();
         self.ctx.request_repaint();
     }
 
+    fn reader_covered(&self) -> bool {
+        self.account_open || self.rules_open || self.extra_edit.is_some() || self.rule_edit.is_some() || self.ai_open || self.auto_open || self.gcal_open || self.about_open || self.diag_open || self.editor.is_some() || self.module != Module::Mail || self.mail_view.in_background()
+    }
+
     /// Ends the app for good (from the tray icon or the menu).
     fn quit(&mut self) {
+        if self.queue_save_error || !self.pending_cancellations.is_empty() {
+            self.quit_after_signature = false;
+            self.show_window(&self.ctx.clone());
+            self.set_status(t!("core.outbox.unsaved"));
+            return;
+        }
+        self.finish_quit();
+    }
+
+    fn finish_quit(&mut self) {
+        if self.composers.iter().any(|c| c.preparing_send_or_save()) {
+            self.set_status(t!("compose.safety.copying"));
+            return;
+        }
+        let warning = self.composers.iter().find(|c| c.awaiting_send_confirmation());
+        if let Some(c) = warning.or_else(|| self.composers.first()).filter(|_| !crate::unseen()) {
+            self.quit_after_signature = false;
+            let viewport = egui::ViewportId::from_hash_of(("compose", c.key));
+            self.ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Minimized(false));
+            self.ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Focus);
+            if !c.ask_close && warning.is_none() { self.ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Close); }
+            return;
+        }
         if self.sig_edit.as_ref().is_some_and(|e| e.saving.is_some()) {
             self.quit_after_signature = true;
             self.ctx.request_repaint_after(std::time::Duration::from_secs(1));
             return;
         }
         self.quit_after_signature = false;
+        if let Some(draft) = self.account_edit.take() { self.commit_account_edit(draft); }
         self.quitting = true;
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -1391,21 +1481,23 @@ tel.: 600-100-200".into();
     }
 
     /// Writes the mailbox and account to disk; the password only in its Windows-encrypted form.
-    fn save_to(&mut self, storage: &mut dyn eframe::Storage) {
+    fn save_to(&mut self, mut storage: Option<&mut dyn eframe::Storage>) {
         // eframe has just stored the window as Windows reports it. Minimized or in the tray that
         // is no place, no size and "not maximized", so after a restart (an update comes while the
         // app is in the background) the window came back small, elsewhere and not maximized; the
         // last state from the screen is kept instead
         // shortcut: eframe stores the window every 30 s, so a change in the last 30 s before the
         // window left the screen is not kept; store it on minimize/hide if that turns out to matter
-        if self.main_hwnd.is_some_and(window_on_screen) {
-            self.last_window = storage.get_string("window");
-        } else if let Some(w) = &self.last_window {
-            storage.set_string("window", w.clone());
+        if let Some(storage) = storage.as_deref_mut() {
+            if self.main_hwnd.is_some_and(window_on_screen) {
+                self.last_window = storage.get_string("window");
+            } else if let Some(w) = &self.last_window {
+                storage.set_string("window", w.clone());
+            }
         }
         // nothing to save before the mailbox has been read (it would overwrite it with nothing),
         // nor from a second window of the app
-        if self.shot.is_some() || self.loading.is_some() || self.read_only {
+        if self.shot.is_some() || self.loading.is_some() || self.read_only || self.queue_save_error {
             return;
         }
         // the password is encrypted again only when it changed (the encrypted form differs every
@@ -1434,16 +1526,51 @@ tel.: 600-100-200".into();
                     // nothing of it counts as written: the next save looks through the messages
                     // again, and the texts stay in memory
                     self.db_dirty |= dirty;
-                    // shortcut: redb takes no more writes on this file until it is opened again,
-                    // so the person is asked to start the app again (reopening it here, with the
-                    // fingerprints matched to what the failed commit left, would save it in place)
+                    // A failed redb handle cannot confirm another commit. Retry opens a new one.
                     self.set_status(t!("core.app.save_failed", e = e));
+                    for (id, previous) in self.awaiting_commit.drain(..) {
+                        self.store.deliveries.insert(id, previous);
+                    }
+                    for (tx, _) in self.draft_receipts.drain(..) {
+                        let _ = tx.send(Err("Could not commit draft. Check Drafts before retrying.".into()));
+                    }
+                    self.queue_save_error = true;
+                } else {
+                    self.queue_save_error = false;
+                    let saved = std::mem::take(&mut self.pending_saves);
+                    if !saved.is_empty() { self.ctx.request_repaint(); }
+                    // Start the full undo interval after the potentially slow first commit.
+                    let undo_until = chrono::Utc::now().timestamp_millis() + 10_000;
+                    for id in self.undo_after_save.drain() {
+                        if let Some(state) = self.store.deliveries.get_mut(&id) {
+                            let delay = std::time::Duration::from_secs(10);
+                            self.undo_deadlines.insert(id, std::time::Instant::now() + delay);
+                            *state = crate::model::Delivery::Waiting(undo_until);
+                            self.pending_saves.insert(id);
+                            self.save_now = true;
+                            self.ctx.request_repaint();
+                        }
+                    }
+                    if saved.iter().any(|&id| self.msg(id).is_some_and(|m| m.folder == Folder::Drafts)) {
+                        self.set_status(t!("compose.status.draft_saved"));
+                    }
+                    if !self.pending_cancellations.is_empty() {
+                        self.pending_cancellations.clear();
+                        self.set_status(t!("core.outbox.cancelled"));
+                    }
+                    for (tx, said) in self.draft_receipts.drain(..) {
+                        let _ = tx.send(Ok(said));
+                    }
+                    if let Some(storage) = storage.as_deref_mut() {
+                        eframe::set_value(storage, "store", &"moved to mail.redb");
+                    }
+                    self.submit_committed();
                 }
                 crate::diag::took("app: save to database", t, format!("{} messages", self.store.messages.len()));
-                // the old single-file copy is no longer needed: keep that file small
-                eframe::set_value(storage, "store", &"moved to mail.redb");
             }
-            None => eframe::set_value(storage, "store", &self.store),
+            None => if let Some(storage) = storage.as_deref_mut() {
+                eframe::set_value(storage, "store", &self.store);
+            },
         }
         // layout choices
         let p = &mut self.prefs;
@@ -1453,7 +1580,9 @@ tel.: 600-100-200".into();
         p.side_agenda = self.side_mode == SideMode::Agenda;
         p.side_history = self.side_mode == SideMode::History;
         p.cal_week = self.cal_view == CalView::Week;
-        eframe::set_value(storage, "prefs", &self.prefs);
+        if let Some(storage) = storage {
+            eframe::set_value(storage, "prefs", &self.prefs);
+        }
         self.finder.save(&self.store.messages);
         crate::diag::give_back_memory();
     }
@@ -1525,6 +1654,7 @@ impl eframe::App for MailApp {
         // with the screen's own input)
         self.close_to_tray(&ctx);
         self.web_target = None;
+        self.read_painted = None;
         if self.loading_screen(ui) { return; }
         if self.preview.is_some() {
             // only the newest messages: to look at until the whole mailbox is in (anything done
@@ -1535,9 +1665,6 @@ impl eframe::App for MailApp {
         // the same for the main window (the keyboard back from the email view)
         if self.main_hwnd.is_some_and(|h| focus_state(h) == "this window") && !ctx.input(|i| i.focused) {
             ctx.input_mut(|i| i.focused = true);
-        }
-        if self.preview.is_none() {
-            self.read_after_a_while(&ctx);
         }
         self.nav_test_step(&ctx);
         {
@@ -1564,28 +1691,34 @@ impl eframe::App for MailApp {
             });
 
 
+        self.outbox_panel(ui);
+        let nav_limit = if self.module == Module::Mail && self.show_side {
+            (ui.available_width() - 624.0).clamp(150.0, 380.0)
+        } else { 380.0 };
         let nav = egui::Panel::left("nav")
             .default_size(self.prefs.nav_width)
-            .size_range(150.0..=380.0)
+            .size_range(150.0..=nav_limit)
             .resizable(true)
             .frame(Frame::new().fill(BG()).inner_margin(Margin { left: 6, right: 6, top: 0, bottom: 0 }))
             .show(ui, |ui| {
                 let _p = crate::prof::span("left bar");
                 self.nav_bar(ui)
             });
-        if !minimized_or_tiny(&ctx) {
+        if !minimized_or_tiny(&ctx) && (nav_limit == 380.0 || nav.response.rect.width() < nav_limit) {
             self.prefs.nav_width = nav.response.rect.width();
         }
-        if self.show_side {
+        // Reserve room for the list and the reader using this frame's actual width.
+        let max_side = if self.module == Module::Mail { (ui.available_width() - 380.0).min(420.0) } else { 420.0 };
+        if self.show_side && max_side >= 240.0 {
             let side = egui::Panel::right("side")
                 .default_size(self.prefs.side_width)
-                .size_range(240.0..=420.0)
+                .size_range(240.0..=max_side)
                 .frame(Frame::new().fill(BG()))
                 .show(ui, |ui| {
                     let _p = crate::prof::span("calendar side");
                     self.side_bar(ui)
                 });
-            if !minimized_or_tiny(&ctx) {
+            if !minimized_or_tiny(&ctx) && (max_side == 420.0 || side.response.rect.width() < max_side) {
                 self.prefs.side_width = side.response.rect.width();
             }
         } else {
@@ -1630,16 +1763,20 @@ impl eframe::App for MailApp {
         }
         match self.module {
             Module::Mail => {
+                // Resizing or opening the calendar must not reduce the HTML viewport to zero.
+                let max_list = (ui.available_width() - 160.0).clamp(200.0, 520.0);
                 let list = egui::Panel::left("list")
                     .default_size(self.prefs.list_width)
-                    .size_range(260.0..=520.0)
+                    .size_range(260.0_f32.min(max_list)..=max_list)
                     .frame(Frame::new().fill(BG()))
                     .show(ui, |ui| {
                         let _p = crate::prof::span("message list");
                         self.message_list(ui)
                     });
                 if !minimized_or_tiny(&ctx) {
-                    self.prefs.list_width = list.response.rect.width();
+                    if list.response.rect.width() < max_list || max_list == 520.0 {
+                        self.prefs.list_width = list.response.rect.width();
+                    }
                 }
                 egui::CentralPanel::default()
                     .frame(Frame::new().fill(BG()))
@@ -1705,7 +1842,7 @@ impl eframe::App for MailApp {
         self.flash_ui(&ctx);
         // The browser view sits on top of everything, so it steps aside while a menu or dialog is open.
         // (and in the background: an open writing window keeps the screen drawn, but the view stays closed)
-        let covered = self.account_open || self.rules_open || self.extra_edit.is_some() || self.rule_edit.is_some() || self.ai_open || self.auto_open || self.gcal_open || self.about_open || self.diag_open || self.editor.is_some() || self.module != Module::Mail || self.mail_view.in_background();
+        let covered = self.reader_covered();
         let want = if covered {
             None
         } else {
@@ -1766,6 +1903,10 @@ impl eframe::App for MailApp {
         let p_web = crate::prof::span("mail view (browser)");
         self.mail_view.sync(frame, want.as_ref().map(|(m, r)| (m, *r)));
         drop(p_web);
+        if self.preview.is_none() {
+            self.read_after_a_while(&ctx, covered);
+        }
+        self.bench_present(&ctx);
         self.apply_actions();
         self.screenshot_step(&ctx);
 
@@ -1775,6 +1916,7 @@ impl eframe::App for MailApp {
     /// saving, the regular check for new mail, the tray icon, and closing → minimizing.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_loading(frame);
+        self.poll_reopen();
         self.poll_signature_save();
         if self.quit_after_signature {
             if self.sig_edit.as_ref().is_some_and(|e| e.save_failed) {
@@ -1791,7 +1933,7 @@ impl eframe::App for MailApp {
         self.poll_ai_drafts();
         self.poll_agent_asks();
         // agent access switched on, but Tailscale wasn't up yet: tried again now and then
-        if self.prefs.mcp_on && self.hub.addr.is_none() && self.loading.is_none() && !self.read_only {
+        if std::env::var_os("POCZTA_OFFLINE").is_none() && self.prefs.mcp_on && self.hub.addr.is_none() && self.loading.is_none() && !self.read_only {
             if self.agents_tried.elapsed().as_secs() >= 60 {
                 self.start_agents();
             }
@@ -1908,11 +2050,11 @@ impl eframe::App for MailApp {
         if std::env::var("POCZTA_START").as_deref() == Ok("htmlfirst") && self.loading.is_none() && self.clock() > 6.0 {
             use std::sync::atomic::{AtomicBool, Ordering};
             static PRESSED: AtomicBool = AtomicBool::new(false);
-            if !PRESSED.swap(true, Ordering::Relaxed) {
+            if self.selected.is_some_and(|id| self.mail_view.bench_content_ready(id)) && !PRESSED.swap(true, Ordering::Relaxed) {
                 // test: Delete pressed inside the email (first: how many of its links are marked
                 // as opening another site than they show; the test page has 2 such of 4)
                 crate::diag::log(format!("keytest: selected before {:?}", self.selected));
-                self.mail_view.run_js("chrome.webview.postMessage('marked-'+document.querySelectorAll('.pz-warn').length);setTimeout(function(){document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Delete',bubbles:true}))},400)");
+                self.mail_view.run_js("pzSend('marked-'+document.querySelectorAll('.pz-warn').length);setTimeout(function(){document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'Delete',bubbles:true}))},400)");
             }
         }
         if let Ok(file) = std::env::var("POCZTA_PREVIEW_TEST") {
@@ -1940,7 +2082,7 @@ impl eframe::App for MailApp {
                 // (its script and its `onerror=` must not run: each would say so in the log as a key;
                 // nor may its refresh to the app's own key address delete the message: the log
                 // says it was refused, and only the one Delete of the key test follows)
-                let page = "<html><head><meta http-equiv='refresh' content='0;url=poczta-key://delete'></head><body style='font-family:Segoe UI;margin:24px'><script>chrome.webview.postMessage('email-script')</script><img src='x:' style='display:none' onerror=\"chrome.webview.postMessage('email-attribute')\"><h2>Asystent Farmaceuty</h2><p style='color:#1e6fd9'>Ta treść powinna być widoczna obok otwartego menu.</p><p><a href='https://evil.example/login'>www.mojbank.pl</a> · <a href='https://www.mojbank.pl/x'>mojbank.pl</a> · <a href='https://drive.example/f'>raport.pdf</a> · <a href='https://a.b.com.pl/'>https://c.d.com.pl/x</a></p><p>".to_string() + &"Linia tekstu. ".repeat(80) + "</p></body></html>";
+                let page = "<html><head><meta http-equiv='refresh' content='0;url=poczta-key://delete'></head><body style='font-family:Segoe UI;margin:24px'><script>pzSend('email-script')</script><img src='x:' style='display:none' onerror=\"pzSend('email-attribute')\"><h2>Asystent Farmaceuty</h2><p style='color:#1e6fd9'>Ta treść powinna być widoczna obok otwartego menu.</p><p><a href='https://evil.example/login'>www.mojbank.pl</a> · <a href='https://www.mojbank.pl/x'>mojbank.pl</a> · <a href='https://drive.example/f'>raport.pdf</a> · <a href='https://a.b.com.pl/'>https://c.d.com.pl/x</a></p><p>".to_string() + &"Linia tekstu. ".repeat(80) + "</p></body></html>";
                 let file = crate::model::cache_put(page.as_bytes(), "html");
                 let first = self.visible_ids().first().copied();
                 if let Some(m) = first.and_then(|id| self.msg_mut(id)) {
@@ -2006,20 +2148,24 @@ impl eframe::App for MailApp {
         self.poll_topics();
         self.check_signature();
         self.flush_ops();
-        let allow_download = self.store.account.can_connect() && self.store.has_real_mail;
+        let allow_download = self.store.account.can_connect() && self.store.has_real_mail && std::env::var_os("POCZTA_OFFLINE").is_none();
         if self.loading.is_none() {
             let _p = crate::prof::span("search upkeep");
             self.finder.tick(&self.store.messages, self.struct_sig, &self.search, allow_download, ctx);
         }
+        self.poll_snapshots();
         self.auto_sync();
+        self.check_outbox();
         self.watch_inbox();
         self.install_update(ctx);
         self.background_memory(ctx);
         if self.save_now {
             self.save_now = false;
             if let Some(storage) = frame.storage_mut() {
-                self.save_to(storage);
+                self.save_to(Some(storage));
                 storage.flush();
+            } else {
+                self.save_to(None);
             }
         }
         // speed test of closing: the app closes itself after the given time
@@ -2076,7 +2222,7 @@ impl eframe::App for MailApp {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let t = std::time::Instant::now();
-        self.save_to(storage);
+        self.save_to(Some(storage));
         crate::diag::took("app: save (automatic or on closing)", t, "");
     }
 
@@ -2087,6 +2233,13 @@ impl eframe::App for MailApp {
         // the database is closed properly (else it checks itself on the next start)
         self.finder.wait_saved();
         let t = std::time::Instant::now();
+        if !self.queue_save_error && !self.read_only && self.pending_saves.is_empty()
+            && self.pending_cancellations.is_empty() && self.shot.is_none()
+            && self.store.deliveries.values().any(|d| matches!(d, crate::model::Delivery::Waiting(_))) {
+            if let Some(db) = &self.db {
+                if let Err(e) = db.allow_resume() { crate::diag::log(format!("queue paused: {e}")); }
+            }
+        }
         let closed = self.db.take().is_some_and(|d| d.close());
         crate::diag::took("closing: database closed", t, if closed { "" } else { "NOT closed (still in use)" });
         let t = std::time::Instant::now();
@@ -2223,7 +2376,7 @@ mod tests {
         other.account = 1;
         let mut here = vec![msg(Trash, Some(7), "A"), msg(Trash, None, "B"), msg(Trash, None, "C"), msg(Sent, None, ""), other, msg(Archive, None, "D")];
         let key = fingerprint("Faktura", "a@example.com", &date);
-        let mut bin = copies_by_fingerprint(&here, 0, Trash, false);
+        let mut bin = copies_by_fingerprint(&here, 0, Trash);
         let mut found = bin.get(&key).cloned().unwrap();
         found.sort();
         assert_eq!(found, vec![1, 2]);
@@ -2241,26 +2394,29 @@ mod tests {
         assert_eq!(take_copy(&here, &mut two, &msg(Trash, Some(11), "")), None);
         // a copy that got its number meanwhile is never taken
         here[3].uid = Some(12);
-        assert_eq!(take_copy(&here, &mut two, &msg(Trash, Some(11), "E")), Some(1));
+        assert_eq!(take_copy(&here, &mut two, &msg(Trash, Some(11), "E")), None);
         // the same start of text: the attachments tell them apart, or nothing is taken; a copy
-        // whose text is on disk (only its start kept) is compared by that start
+        // whose text is on disk must match the original wire bytes
         let long = "Dzień dobry, w załączniku przesyłamy fakturę za listopad. ".repeat(4);
-        let with = |files: &[&str]| Message { attachments: files.iter().map(|s| s.to_string()).collect(), ..msg(Trash, None, &long) };
+        let with = |files: &[&str]| Message { wire_id: std::num::NonZeroU64::new(1), attachments: files.iter().map(|s| s.to_string()).collect(), ..msg(Trash, None, &long) };
         let mut on_disk = with(&["a.pdf"]);
         on_disk.snippet = crate::model::snippet_of(&on_disk.body);
         on_disk.body.clear();
+        on_disk.on_disk = true;
         let twins = vec![on_disk, with(&["b.pdf"])];
         assert_eq!(take_copy(&twins, &mut vec![0, 1], &Message { uid: Some(20), ..with(&["b.pdf"]) }), Some(1));
         assert_eq!(take_copy(&twins, &mut vec![0, 1], &Message { uid: Some(20), ..with(&["a.pdf"]) }), Some(0));
         assert_eq!(take_copy(&twins, &mut vec![0, 1], &Message { uid: Some(20), ..with(&["c.pdf"]) }), None);
-        // the inbox looks at the inbox, the bin and spam (the archive only while a move is on its
-        // way to the server); sent mail at sent mail
+        let mut different = with(&["a.pdf"]);
+        different.attachment_files.push("other.pdf".into());
+        assert_eq!(take_copy(&twins, &mut vec![0], &different), None);
+        different.attachment_files.clear();
+        different.wire_id = std::num::NonZeroU64::new(2);
+        assert_eq!(take_copy(&twins, &mut vec![0], &different), None);
+        // A copy in another folder can never consume an incoming message.
         let here = vec![msg(Trash, None, ""), msg(Junk, None, ""), msg(Archive, None, ""), msg(Sent, None, ""), msg(Inbox, None, "")];
-        let mut inbox = copies_by_fingerprint(&here, 0, Inbox, false).remove(&key).unwrap();
-        inbox.sort();
-        assert_eq!(inbox, vec![0, 1, 4]);
-        assert_eq!(copies_by_fingerprint(&here, 0, Inbox, true).get(&key).map(Vec::len), Some(4));
-        assert_eq!(copies_by_fingerprint(&here, 0, Sent, false).get(&key).cloned(), Some(vec![3]));
+        assert_eq!(copies_by_fingerprint(&here, 0, Inbox).remove(&key), Some(vec![4]));
+        assert_eq!(copies_by_fingerprint(&here, 0, Sent).remove(&key), Some(vec![3]));
     }
 
     /// A new folder needs a name of its own: not empty, not the favourites, not one already

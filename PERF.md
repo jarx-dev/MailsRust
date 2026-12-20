@@ -73,3 +73,43 @@ działają tylko, gdy są widoczne. Ciągłego `request_repaint()` w spoczynku n
 3. `scripts/win-test.sh run 60000` — spoczynek; `run 40000 POCZTA_BENCH=1 POCZTA_PROFILE=1` — przeglądanie;
    `run 10000 POCZTA_START=menu` — scenariusz z zapisem do bazy. Wyniki w `~/mailrust-tests/<czas>/`
    (`sync.log` z `startup:` i `database:`, `cpu-mem.csv` co sekundę).
+
+## Porównanie czytania i przewijania
+
+Uruchom `scripts/win-test.sh run 240000 POCZTA_BENCH=reader` na istniejącej kopii skrzynki
+testowej. Przy większej liczbie pominięć dolicz do 5 sekund na każdą wiadomość
+bez gotowej treści, poza czasem otwierania wiadomości, startu, przewijania i odpoczynku.
+Benchmark działa w trybie offline z osobnym katalogiem danych. Otwiera kolejno do
+100 wiadomości z bieżącego widoku bez zmiany ich statusu przeczytania. Pomija wiadomości
+z nagłówkami bez pełnej treści oraz błędy odczytu. Przewija listę przez 5 sekund i zapisuje
+`bench reader v5` w `sync.log` po 2 minutach bezczynności i sprawdzeniu treści w tle.
+Wynik wymaga przesunięcia listy o przynajmniej 20 punktów oraz pełnego pomiaru pamięci.
+Tryb offline blokuje zasoby internetowe w treści wiadomości. W WebView2 blokuje również
+osadzone obrazy odczytywane z plików. Blitz dopuszcza pliki z katalogu cache kopii testowej,
+więc ścieżki zapisane do cache pierwotnej skrzynki są odrzucane.
+
+- **Otwieranie.** Czas od zlecenia wyboru do klatki z treścią. Dla HTML w WebView2 punktem
+  końcowym jest pierwsza klatka aplikacji po sygnale gotowości konkretnego dokumentu, a dla Blitz
+  pierwsza klatka z fragmentem obrazu. Pomiar nie obejmuje fizycznego wyświetlenia na monitorze.
+  Przejście z WebView2 na zastępczy podgląd tekstowy lub HTML pomija tę wiadomość w pomiarze.
+- **Przewijanie.** Odstępy między kolejnymi klatkami interfejsu oraz odsetek odstępów powyżej
+  17,67 ms przy budżecie dla 60 Hz i marginesie 1 ms. Pomiar obejmuje odstęp do pierwszej
+  klatki kończącej rysowanie listy po upływie pięciu sekund. Przewijanie pozostaje
+  w zakresie dostępnej treści.
+- **Pamięć.** Prywatna pamięć procesu Poczty przed otwarciami, po otwarciach i po bezczynności.
+  Oddzielne procesy WebView2 nie wchodzą do tego pomiaru.
+
+Zachowaj tę samą kopię danych, widok, rozmiar okna, tryb renderowania i profil kompilacji.
+Wykonaj po trzy przebiegi każdej wersji na tym samym komputerze przy tym samym odświeżaniu.
+Do porównań stosuj foldery bezpośrednio z `scripts/win-test.sh` albo ich pliki `sync.log`.
+
+```sh
+python3 scripts/bench-compare.py --before wynik-a1 wynik-a2 wynik-a3 --after wynik-b1 wynik-b2 wynik-b3
+```
+
+Skrypt porównuje mediany z przebiegów z tą samą treścią wiadomości w tej samej kolejności,
+stanem załączników (nazwami, dostępnością i rozmiarem), obrazami CID dostępnymi dla Blitz,
+rendererem i geometrią okna. Dopuszczalna różnica w zasięgu przewijania to 5% lub 10 punktów,
+w zależności od tego, która wartość jest większa. Domyślny limit regresji to 15%, z minimalnym marginesem
+2 ms dla otwierania, 1 ms dla klatek, 3 punkty procentowe dla przekroczeń budżetu i 16 MB
+dla pamięci. Kod wyjścia 1 oznacza przekroczony limit, a 2 oznacza brak pełnego porównania.

@@ -1,7 +1,7 @@
 //! Talking to real mail servers: receiving over IMAP, sending over SMTP.
 //! Everything runs on a background thread and reports back through a channel.
 
-use crate::model::{Account, Folder, Message};
+use crate::model::{Account, Delivery, Folder, Message};
 use chrono::{Local, TimeZone};
 use std::sync::mpsc::Sender;
 
@@ -9,7 +9,8 @@ pub enum NetResult {
     /// One step of a sync of the account `account` (its `account_id`; its place in the list,
     /// `sync.acct`, may have changed meanwhile: an account removed moves the ones after it up).
     Received { sync: InboxSync, account: String },
-    Sent { id: u64 },
+    Sent { id: u64, mail_id: Option<std::num::NonZeroU64> },
+    SendFailed { id: u64, error: String, state: Delivery },
     Failed { what: String, error: String, id: Option<u64> },
     SignedIn(crate::oauth::LoginResult),
     SignInFailed(String),
@@ -30,7 +31,20 @@ pub enum NetResult {
 /// What tells a mail account apart in results that come back later: its address, login and
 /// server (two accounts may share an address).
 pub fn account_id(a: &Account) -> String {
-    format!("{}|{}|{}|{}", a.email, a.username, a.imap_host, a.imap_port)
+    let login = if a.imap_host.eq_ignore_ascii_case("imap.gmail.com") { a.username.to_ascii_lowercase() } else { a.username.clone() };
+    serde_json::json!([a.email.to_ascii_lowercase(), login, a.imap_host.to_ascii_lowercase(), a.imap_port, a.google_sub]).to_string()
+}
+
+/// Persisted identity of the configuration that a queued message was prepared for.
+/// Serialize each field separately, including the fields used by account_id, so a
+/// delimiter in a username or display name cannot make two configurations equal.
+pub fn submission_id(a: &Account) -> String {
+    serde_json::json!([
+        a.email, a.username, a.imap_host, a.imap_port,
+        a.smtp_host, a.smtp_port, a.display_name, a.use_oauth,
+        if a.use_oauth { a.oauth_client_id.trim() } else { "" },
+        if a.use_oauth { &a.google_sub } else { "" },
+    ]).to_string()
 }
 
 /// What to change in Gmail's rules before reading them again.
@@ -399,6 +413,8 @@ fn mime_of(name: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "tif" | "tiff" => "image/tiff",
         "txt" | "log" => "text/plain; charset=utf-8",
         "csv" => "text/csv; charset=utf-8",
         "html" | "htm" => "text/html; charset=utf-8",
@@ -569,7 +585,7 @@ pub fn fetch_full(account: Account, acct: u32, wanted: Vec<(u64, u32)>, uidvalid
             let mailbox = if folder == Folder::Inbox { "INBOX".to_string() } else { special_mailbox(&account, folder).ok_or_else(|| t!("core.net.folder_missing").into_owned())? };
             let mut session = open_session(&account)?;
             let mbox = session.examine(&mailbox).map_err(|e| e.to_string())?;
-            if uidvalidity != 0 && mbox.uid_validity.is_some_and(|v| v != uidvalidity) {
+            if uidvalidity == 0 || mbox.uid_validity != Some(uidvalidity) {
                 return Err(t!("core.net.message_gone").into_owned());
             }
             Ok(session)
@@ -619,16 +635,24 @@ pub fn fetch_full(account: Account, acct: u32, wanted: Vec<(u64, u32)>, uidvalid
     });
 }
 
-pub fn send(account: Account, mail: Outgoing, tx: Sender<NetResult>, ctx: eframe::egui::Context) {
+pub fn send(account: Account, mail: Message, reader: crate::db::TextReader, tx: Sender<NetResult>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
         let id = mail.id;
-        let res = match guarded(|| smtp_send(&account, &mail)) {
-            Ok(()) => NetResult::Sent { id },
-            Err(e) => NetResult::Failed {
-                what: "Sending mail".into(),
-                error: e,
-                id: Some(id),
-            },
+        let mut state = Delivery::Failed;
+        let res = match guarded(|| {
+            let body = if mail.on_disk {
+                reader.text(id).ok_or_else(|| t!("core.outbox.unreadable").into_owned())?
+            } else { mail.body };
+            let html = if mail.html_path.is_empty() { None } else {
+                Some(std::fs::read_to_string(mail.html_path).map_err(|e| e.to_string())?)
+            };
+            smtp_send(&account, &Outgoing {
+                id, to: mail.to, cc: mail.cc, subject: mail.subject, body, html,
+                inline: mail.inline, files: mail.attachment_files,
+            }, &mut state)
+        }) {
+            Ok(mail_id) => NetResult::Sent { id, mail_id },
+            Err(error) => NetResult::SendFailed { id, error, state },
         };
         let _ = tx.send(res);
         ctx.request_repaint();
@@ -716,8 +740,6 @@ pub enum Op {
     Archive { uid: u32 },
     Seen { uid: u32, on: bool },
     Flagged { uid: u32, on: bool },
-    /// The same change for a message in another folder of the server (sent mail, bin, spam).
-    In(Folder, Box<Op>),
     /// Delete for good (from the bin or spam).
     Expunge { uid: u32 },
     /// Back into the inbox (from the bin or spam).
@@ -730,8 +752,19 @@ fn quote_label(label: &str) -> String {
     format!("\"{}\"", enc.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Carries out queued changes on the server in one connection. Returns how many failed.
-pub fn run_ops(account: Account, ops: Vec<Op>, tx: Sender<NetResult>, ctx: eframe::egui::Context) {
+/// A UID is scoped to the folder and its numbering at the time of the action.
+pub type FolderOp = (Folder, u32, Op);
+
+fn selected_validity(lines: &[String]) -> Option<u32> {
+    lines.iter().find_map(|line| {
+        let mut words = line.split_ascii_whitespace();
+        if words.next()? != "*" || !words.next()?.eq_ignore_ascii_case("OK")
+            || !words.next()?.eq_ignore_ascii_case("[UIDVALIDITY") { return None; }
+        words.next()?.strip_suffix(']')?.parse().ok().filter(|&v| v != 0)
+    })
+}
+
+pub fn run_ops(account: Account, ops: Vec<FolderOp>, tx: Sender<NetResult>, ctx: eframe::egui::Context) {
     std::thread::spawn(move || {
         let res = guarded(|| -> Result<usize, String> {
             let token = if account.use_oauth { Some(oauth_token(&account)?) } else { None };
@@ -740,21 +773,17 @@ pub fn run_ops(account: Account, ops: Vec<Op>, tx: Sender<NetResult>, ctx: efram
             let mut junk: Option<Option<String>> = None;
             let mut failed = 0;
             let expunge = |c: &mut crate::rawimap::RawImap, uid: u32| {
-                c.cmd(&format!("UID EXPUNGE {uid}")).or_else(|_| c.cmd("EXPUNGE")).is_ok()
+                c.cmd(&format!("UID EXPUNGE {uid}")).is_ok()
             };
             // changes to inbox messages first, then those in the other folders, each in its own
-            let mut inbox: Vec<Op> = Vec::new();
-            let mut others: Vec<(Folder, Vec<Op>)> = Vec::new();
-            for op in ops {
-                match op {
-                    Op::In(f, b) => match others.iter_mut().find(|x| x.0 == f) {
-                        Some(g) => g.1.push(*b),
-                        None => others.push((f, vec![*b])),
-                    },
-                    o => inbox.push(o),
-                }
+            let mut inbox = Vec::new();
+            let mut others: Vec<(Folder, Vec<(u32, Op)>)> = Vec::new();
+            for (f, validity, op) in ops {
+                if f == Folder::Inbox { inbox.push((validity, op)); }
+                else if let Some(g) = others.iter_mut().find(|x| x.0 == f) { g.1.push((validity, op)); }
+                else { others.push((f, vec![(validity, op)])); }
             }
-            let mut groups: Vec<(String, Vec<Op>)> = Vec::new();
+            let mut groups = Vec::new();
             if !inbox.is_empty() {
                 groups.push(("INBOX".into(), inbox));
             }
@@ -766,13 +795,14 @@ pub fn run_ops(account: Account, ops: Vec<Op>, tx: Sender<NetResult>, ctx: efram
                 }
             }
             for (mailbox, ops) in groups {
-            if c.cmd(&format!("SELECT {}", crate::rawimap::RawImap::quote(&mailbox))).is_err() {
+            let Some(current) = c.cmd(&format!("SELECT {}", crate::rawimap::RawImap::quote(&mailbox))).ok()
+                .and_then(|lines| selected_validity(&lines)) else {
                 failed += ops.len();
                 continue;
-            }
-            for op in ops {
+            };
+            for (expected, op) in ops {
+                if expected != current { failed += 1; continue; }
                 let ok = match op {
-                    Op::In(..) => false,
                     Op::Expunge { uid } => c.cmd(&format!("UID STORE {uid} +FLAGS (\\Deleted)")).is_ok() && expunge(&mut c, uid),
                     Op::ToInbox { uid } => {
                         c.cmd(&format!("UID MOVE {uid} INBOX")).is_ok()
@@ -1028,7 +1058,7 @@ pub fn benchmark(acc: &Account, n: u32) -> Result<(), String> {
     let mut msgs = Vec::new();
     let t = std::time::Instant::now();
     let parts: Vec<Vec<u32>> = uids.chunks(PART).map(|c| c.to_vec()).collect();
-    parallel_download(acc, "INBOX", parts, WORKERS, true, |_, m| {
+    parallel_download(acc, "INBOX", mbox.uid_validity.unwrap_or(0), parts, WORKERS, true, |_, m| {
         msgs.extend(m);
         true
     })?;
@@ -1059,6 +1089,7 @@ const PART: usize = 50;
 fn parallel_download(
     acc: &Account,
     mailbox: &str,
+    validity: u32,
     batches: Vec<Vec<u32>>,
     workers: usize,
     strict: bool,
@@ -1076,7 +1107,11 @@ fn parallel_download(
         let (queue, stop, rtx, acc, mailbox) = (queue.clone(), stop.clone(), rtx.clone(), acc.clone(), mailbox.to_string());
         std::thread::spawn(move || {
             let t = std::time::Instant::now();
-            let mut session = match open_session(&acc).and_then(|mut s| s.examine(&mailbox).map(|_| s).map_err(|e| e.to_string())) {
+            let mut session = match open_session(&acc).and_then(|mut s| {
+                let selected = s.examine(&mailbox).map_err(|e| e.to_string())?;
+                if validity == 0 || selected.uid_validity != Some(validity) { return Err("UIDVALIDITY changed".into()); }
+                Ok(s)
+            }) {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = rtx.send((usize::MAX, Err(e)));
@@ -1267,7 +1302,7 @@ fn fetch_inbox(
     if incremental.is_none() && wanted.len() > PART {
         // the very first time: several connections at once
         let parts: Vec<Vec<u32>> = wanted.chunks(PART / 2).map(|c| c.to_vec()).collect();
-        parallel_download(acc, mailbox, parts, WORKERS, true, |_, msgs| {
+        parallel_download(acc, mailbox, uidvalidity, parts, WORKERS, true, |_, msgs| {
             first.new.extend(msgs);
             true
         })?;
@@ -1331,7 +1366,7 @@ fn fetch_inbox(
         let mut prefix = 0usize;
         let mut got = 0usize;
         let t = std::time::Instant::now();
-        parallel_download(acc, mailbox, batches.clone(), WORKERS, false, |i, mut msgs| {
+        parallel_download(acc, mailbox, uidvalidity, batches.clone(), WORKERS, false, |i, mut msgs| {
             let t2 = std::time::Instant::now();
             labels.label(&mut msgs);
             crate::diag::took("  tags", t2, "");
@@ -1473,8 +1508,7 @@ fn addresses(list: Option<mail_parser::AddressList>) -> String {
             .filter_map(|x| {
                 let addr = x.address()?;
                 let name: String = x.name().unwrap_or("").chars().filter(|c| !",;\"<>".contains(*c)).collect();
-                let name = name.trim();
-                Some(if name.is_empty() || name == addr { addr.to_string() } else { format!("{name} <{addr}>") })
+                Some(mailbox_text(&name, addr))
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -1565,6 +1599,12 @@ pub fn hide_shown_pictures(html_path: &str, inline: &[(String, String)], names: 
     names.len() != before
 }
 
+fn identity(bytes: &[u8]) -> Option<std::num::NonZeroU64> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    std::num::NonZeroU64::new(u64::from_le_bytes(digest[..8].try_into().unwrap()))
+}
+
 pub fn parse(raw: &[u8], seen: bool, flagged: bool) -> Option<Message> {
     let msg = mail_parser::MessageParser::default().parse(raw)?;
     let (from_name, from_addr) = msg
@@ -1588,7 +1628,8 @@ pub fn parse(raw: &[u8], seen: bool, flagged: bool) -> Option<Message> {
         .unwrap_or_default();
     // Pictures inside the email (referenced from the HTML as "cid:…").
     let mut inline = Vec::new();
-    for part in msg.parts() {
+    // An attached message has its own CID namespace, even if IDs collide.
+    for part in msg.root().parts() {
         let Some(cid) = part.content_id() else { continue };
         let Some(ct) = part.content_type() else { continue };
         if !ct.ctype().eq_ignore_ascii_case("image") {
@@ -1659,24 +1700,69 @@ pub fn parse(raw: &[u8], seen: bool, flagged: bool) -> Option<Message> {
         ai: false,
         ai_editable: false,
         auth: crate::phish::auth_results(raw),
+        wire_id: identity(raw),
+        mail_id: msg.message_id().filter(|s| !s.is_empty()).and_then(|s| identity(s.as_bytes())),
     })
+}
+
+/// Keep the envelope, warnings and template substitutions on the same address list.
+pub fn recipient_mailboxes(list: &str) -> Result<Vec<lettre::message::Mailbox>, String> {
+    let (mut quoted, mut escaped, mut angle) = (false, false, false);
+    list.split(|ch| {
+        if escaped {
+            escaped = false;
+        } else {
+            match ch {
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                '<' if !quoted => angle = true,
+                '>' if !quoted => angle = false,
+                ',' | ';' if !quoted && !angle => return true,
+                _ => {}
+            }
+        }
+        false
+    }).map(str::trim).filter(|s| !s.is_empty())
+      .map(|r| r.parse().map_err(|e| format!("\"{r}\": {e}"))).collect()
+}
+
+#[test]
+fn one_contact_cannot_expand_to_multiple_addresses() {
+    for sep in [",", ";"] {
+        assert!(recipient_mailboxes(&mailbox_text("Name", &format!("a@example.org{sep}b@example.org"))).is_err());
+    }
+}
+
+/// A recipient field entry with its display name quoted when required.
+pub fn mailbox_text(name: &str, email: &str) -> String {
+    let email = email.trim();
+    mailbox(name, email).map_or_else(|_| {
+        // Never feed an invalid contact back into the list parser as multiple recipients.
+        if email.contains([',', ';']) { "<invalid>".to_owned() } else { email.to_owned() }
+    }, |address| address.to_string())
+}
+
+fn mailbox(name: &str, email: &str) -> Result<lettre::message::Mailbox, lettre::address::AddressError> {
+    let name = name.trim();
+    let name = (!name.is_empty() && !name.eq_ignore_ascii_case(email))
+        .then(|| name.chars().filter(|ch| !ch.is_control()).collect());
+    Ok(lettre::message::Mailbox::new(name, email.parse()?))
 }
 
 /// The email as it goes out: plain text, or plain text plus a formatted version with its pictures.
 pub fn build_email(acc: &Account, m: &Outgoing) -> Result<lettre::Message, String> {
     use lettre::message::header::ContentType;
     use lettre::message::{Attachment, MultiPart, SinglePart};
-    let from = format!("{} <{}>", acc.display_name, acc.email);
     let mut b = lettre::Message::builder()
-        .from(from.parse().map_err(|e| t!("core.net.your_address", e = e).into_owned())?)
+        .from(mailbox(&acc.display_name, acc.email.trim()).map_err(|e| t!("core.net.your_address", e = e).into_owned())?)
         .subject(m.subject.clone());
     let mut any = false;
-    for r in m.to.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()) {
-        b = b.to(r.parse().map_err(|e| format!("\"{r}\": {e}"))?);
+    for r in recipient_mailboxes(&m.to)? {
+        b = b.to(r);
         any = true;
     }
-    for r in m.cc.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()) {
-        b = b.cc(r.parse().map_err(|e| format!("\"{r}\": {e}"))?);
+    for r in recipient_mailboxes(&m.cc)? {
+        b = b.cc(r);
     }
     if !any {
         return Err(t!("core.net.add_recipient").into_owned());
@@ -1696,14 +1782,9 @@ pub fn build_email(acc: &Account, m: &Outgoing) -> Result<lettre::Message, Strin
         Some(html) => {
             let mut related = MultiPart::related().singlepart(SinglePart::html(html.clone()));
             for (cid, file) in &m.inline {
-                let Ok(bytes) = std::fs::read(file) else { continue };
-                let kind = match file.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
-                    "png" => "image/png",
-                    "jpg" | "jpeg" => "image/jpeg",
-                    "gif" => "image/gif",
-                    "webp" => "image/webp",
-                    _ => "application/octet-stream",
-                };
+                let bytes = std::fs::read(file).map_err(|e| t!("core.net.attachment_unreadable", file = file, e = e).into_owned())?;
+                let kind = mime_of(file);
+                let kind = if kind.starts_with("image/") { kind } else { "application/octet-stream" };
                 let ct = ContentType::parse(kind).map_err(|e| e.to_string())?;
                 related = related.singlepart(Attachment::new_inline(cid.clone()).body(bytes, ct));
             }
@@ -1718,8 +1799,13 @@ pub fn build_email(acc: &Account, m: &Outgoing) -> Result<lettre::Message, Strin
     }
     // attached files after the message
     let mut mixed = if m.html.is_none() { MultiPart::mixed().singlepart(SinglePart::plain(m.body.clone())) } else { MultiPart::mixed().multipart(content) };
+    let mut total = 0u64;
     for f in &m.files {
         let bytes = std::fs::read(f).map_err(|e| t!("core.net.attachment_unreadable", file = f, e = e).into_owned())?;
+        total += bytes.len() as u64;
+        if total > 25 * 1024 * 1024 {
+            return Err(t!("compose.error.too_big", size = format!("{} MiB", total.div_ceil(1024 * 1024))).into_owned());
+        }
         let name = std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "plik".into());
         let ct = ContentType::parse(mime_of(&name)).map_err(|e| e.to_string())?;
         mixed = mixed.singlepart(Attachment::new(name).body(bytes, ct));
@@ -1727,45 +1813,361 @@ pub fn build_email(acc: &Account, m: &Outgoing) -> Result<lettre::Message, Strin
     b.multipart(mixed).map_err(|e| e.to_string())
 }
 
-fn smtp_send(acc: &Account, m: &Outgoing) -> Result<(), String> {
-    use lettre::transport::smtp::authentication::Credentials;
-    use lettre::{SmtpTransport, Transport};
-    let email = build_email(acc, m)?;
-    let host = acc.smtp_host.trim();
-    let builder = if acc.smtp_port == 465 {
-        SmtpTransport::relay(host)
-    } else {
-        SmtpTransport::starttls_relay(host)
+fn smtp_failure(error: &lettre::transport::smtp::Error, submitting: bool, now: i64) -> Delivery {
+    use std::error::Error as _;
+    let handshake = error.source().and_then(|e| e.downcast_ref::<native_tls::HandshakeError<std::net::TcpStream>>());
+    if let Some(native_tls::HandshakeError::Failure(cause)) = handshake {
+        // Schannel erases io::ErrorKind in native-tls. Allow only its explicit EOF
+        // and Windows transport failures before submission, never certificate errors.
+        let reason = cause.to_string();
+        if !submitting && (reason == "unexpected EOF during handshake"
+            || [10053, 10054, 10060].iter().any(|code| reason.ends_with(&format!("(os error {code})")))) {
+            return Delivery::Waiting(now + 60_000);
+        }
     }
-    .map_err(|e| e.to_string())?;
-    let mailer = if acc.use_oauth {
-        builder
-            .port(acc.smtp_port)
-            .credentials(Credentials::new(acc.username.trim().to_string(), oauth_token(acc)?))
-            .authentication(vec![lettre::transport::smtp::authentication::Mechanism::Xoauth2])
-            .build()
+    let handshake_failed = matches!(handshake, Some(native_tls::HandshakeError::Failure(_)));
+    if error.is_permanent() || error.is_client() || (!submitting && (error.is_tls() || handshake_failed)) {
+        Delivery::Failed
+    } else if error.is_transient() || !submitting {
+        Delivery::Waiting(now + 60_000)
     } else {
-        builder
-            .port(acc.smtp_port)
-            .credentials(Credentials::new(acc.username.trim().to_string(), acc.password.clone()))
-            .build()
+        Delivery::Review
+    }
+}
+
+fn connect_implicit_smtp(
+    host: &str,
+    port: u16,
+    timeout: std::time::Duration,
+    hello: lettre::transport::smtp::extension::ClientId,
+    tls: lettre::transport::smtp::client::TlsParameters,
+    state: &mut Delivery,
+) -> Result<lettre::transport::smtp::client::SmtpConnection, String> {
+    use lettre::transport::smtp::client::SmtpConnection;
+    use std::sync::{mpsc, Mutex};
+    // lettre sets socket timeouts after the implicit TLS handshake. If setup outlives
+    // our deadline, it can return a connection but never gets credentials or the mail.
+    // Keep at most one unfinished handshake per endpoint.
+    static CONNECTING: Mutex<Vec<(String, u16)>> = Mutex::new(Vec::new());
+    let endpoint = (host.to_ascii_lowercase(), port);
+    {
+        let mut connecting = CONNECTING.lock().unwrap_or_else(|e| e.into_inner());
+        if connecting.contains(&endpoint) {
+            *state = Delivery::Waiting(chrono::Utc::now().timestamp_millis() + 60_000);
+            return Err(t!("core.outbox.retry_later").into_owned());
+        }
+        connecting.push(endpoint.clone());
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = SmtpConnection::connect((endpoint.0.as_str(), port), Some(timeout), &hello, Some(&tls), None);
+        CONNECTING.lock().unwrap_or_else(|e| e.into_inner()).retain(|a| a != &endpoint);
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(connection)) => Ok(connection),
+        Ok(Err(err)) => {
+            *state = smtp_failure(&err, false, chrono::Utc::now().timestamp_millis());
+            Err(err.to_string())
+        }
+        Err(err) => {
+            *state = Delivery::Waiting(chrono::Utc::now().timestamp_millis() + 60_000);
+            Err(err.to_string())
+        }
+    }
+}
+
+fn smtp_send(acc: &Account, m: &Outgoing, state: &mut Delivery) -> Result<Option<std::num::NonZeroU64>, String> {
+    use lettre::transport::smtp::{
+        authentication::{Credentials, Mechanism, DEFAULT_MECHANISMS},
+        client::{SmtpConnection, TlsParameters},
+        extension::ClientId,
     };
-    mailer.send(&email).map_err(|e| {
+    let mut email = build_email(acc, m)?;
+    let id = format!("{:016x}{:016x}@poczta.invalid", getrandom::u64().map_err(|e| e.to_string())?,
+        getrandom::u64().map_err(|e| e.to_string())?);
+    email.headers_mut().set(lettre::message::header::MessageId::from(format!("<{id}>")));
+    let host = acc.smtp_host.trim();
+    if host.is_empty() || acc.smtp_port == 0 {
+        return Err(t!("core.sync.configure_first").into_owned());
+    }
+    let (secret, mechanisms) = if acc.use_oauth {
+        let token = crate::oauth::access_token_for_submission(
+            &acc.oauth_client_id, &acc.oauth_client_secret, &acc.oauth_refresh_token,
+        ).map_err(|(message, retry)| {
+            if retry {
+                *state = Delivery::Waiting(chrono::Utc::now().timestamp_millis() + 60_000);
+            }
+            message
+        })?;
+        (token, &[Mechanism::Xoauth2][..])
+    } else {
+        (acc.password.clone(), DEFAULT_MECHANISMS)
+    };
+    let tls = TlsParameters::new(host.to_owned()).map_err(|e| e.to_string())?;
+    let hello = ClientId::default();
+    let timeout = std::time::Duration::from_secs(60);
+    let before_submission = |state: &mut Delivery, e: lettre::transport::smtp::Error| {
+        *state = smtp_failure(&e, false, chrono::Utc::now().timestamp_millis());
+        e.to_string()
+    };
+    // Keep the original implicit TLS / required STARTTLS behavior, including certificate
+    // and hostname validation. Use the same connection for setup and submission.
+    let mut conn = if acc.smtp_port == 465 {
+        connect_implicit_smtp(host, acc.smtp_port, timeout, hello, tls, state)?
+    } else {
+        let mut connection = SmtpConnection::connect((host, acc.smtp_port), Some(timeout), &hello, None, None)
+            .map_err(|e| before_submission(state, e))?;
+        connection.starttls(&tls, &hello).map_err(|e| before_submission(state, e))?;
+        connection
+    };
+    let credentials = Credentials::new(acc.username.trim().to_owned(), secret);
+    let response = conn.auth(mechanisms, &credentials).map_err(|e| {
         if acc.use_oauth {
             crate::oauth::forget_tokens();
         }
+        before_submission(state, e)
+    })?;
+    if !response.has_code(235) {
+        return Err(format!("SMTP AUTH: {}", response.code()));
+    }
+    let wire = email.formatted();
+    *state = Delivery::Review;
+    let response = conn.send(email.envelope(), &wire).map_err(|e| {
+        *state = smtp_failure(&e, true, chrono::Utc::now().timestamp_millis());
         e.to_string()
     })?;
-    Ok(())
+    // An unexpected intermediate reply does not confirm that DATA was accepted.
+    if !response.has_code(250) {
+        return Err(format!("SMTP DATA: {}", response.code()));
+    }
+    Ok(identity(id.as_bytes()))
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn nested_mail_cannot_supply_inline_images_to_the_parent() {
+        for cid in ["chart", "CHART"] {
+            let raw = format!("From: sender@example.org\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/html\n\n<img src=\"cid:chart\">\n--b\nContent-Type: image/png\nContent-ID: <chart>\n\nvisible\n--b\nContent-Type: message/rfc822\nContent-Disposition: attachment; filename=hidden.eml\n\nFrom: other@example.org\nContent-Type: image/png\nContent-ID: <{cid}>\n\nprivate\n--b--\n").replace('\n', "\r\n");
+            let parsed = mail_parser::MessageParser::default().parse(raw.as_bytes()).unwrap();
+            assert_eq!(parsed.messages().len(), 2);
+            let m = super::parse(raw.as_bytes(), false, false).unwrap();
+            assert_eq!(m.inline.len(), 1);
+            assert_eq!(std::fs::read_to_string(&m.inline[0].1).unwrap().trim(), "visible");
+        }
+    }
+
+    #[test]
+    fn inline_images_have_image_mime_types() {
+        let account = super::Account { email: "sender@example.org".into(), ..Default::default() };
+        let inline = ["avif", "bmp", "tiff"].into_iter().map(|ext|
+            (ext.to_string(), crate::model::cache_put_checked(b"test image", ext).unwrap())).collect();
+        let mail = super::Outgoing {
+            id: 1, to: "recipient@example.org".into(), cc: String::new(), subject: "Images".into(),
+            body: String::new(), html: Some("<p>Images</p>".into()), inline, files: vec![],
+        };
+        let wire = String::from_utf8(super::build_email(&account, &mail).unwrap().formatted()).unwrap();
+        for ext in ["avif", "bmp", "tiff"] {
+            assert!(wire.contains(&format!("Content-Type: image/{ext}")));
+        }
+    }
+
+    #[test]
+    fn recipient_list_keeps_quoted_names_and_external_domains() {
+        let wire = b"From: a@example.org\r\nMessage-ID: <1234@poczta.invalid>\r\n\r\nHello";
+        assert_eq!(super::parse(wire, false, false).unwrap().mail_id, super::identity(b"1234@poczta.invalid"));
+        let list = super::recipient_mailboxes(r#""Studio 24\"" <a@outside.test>, "Doe, Jane" <b@inside.test>; c@inside.test"#).unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].email.domain(), "outside.test");
+        assert_eq!(list[1].email.user(), "b");
+        assert!(super::recipient_mailboxes("invalid; a@inside.test").is_err());
+    }
+
+    #[test]
+    fn disconnected_implicit_tls_retries_before_submission() {
+        use super::{connect_implicit_smtp, Delivery};
+        use lettre::transport::smtp::{client::TlsParameters, extension::ClientId};
+        use std::{io::Read, net::{Ipv4Addr, TcpListener}, time::Duration};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let _ = socket.read(&mut [0; 8192]);
+        });
+        let mut state = Delivery::Failed;
+        let result = connect_implicit_smtp("127.0.0.1", port, Duration::from_secs(5), ClientId::default(),
+            TlsParameters::new("localhost".into()).unwrap(), &mut state);
+        server.join().unwrap();
+        assert!(result.is_err());
+        assert!(matches!(state, Delivery::Waiting(_)), "{:?}", result.err());
+    }
+
+    #[test]
+    fn stalled_implicit_tls_releases_submission_worker() {
+        use super::{connect_implicit_smtp, Delivery};
+        use lettre::transport::smtp::{client::TlsParameters, extension::ClientId};
+        use std::{net::{Ipv4Addr, TcpListener}, sync::mpsc, time::Duration};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (release, stalled) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let _socket = listener.accept().unwrap();
+            let _ = stalled.recv_timeout(Duration::from_secs(5));
+        });
+        let mut state = Delivery::Failed;
+        let result = connect_implicit_smtp(
+            "127.0.0.1", port, Duration::from_millis(250), ClientId::default(),
+            TlsParameters::new("localhost".into()).unwrap(), &mut state,
+        );
+        let _ = release.send(());
+        server.join().unwrap();
+        assert!(result.is_err());
+        assert!(matches!(state, Delivery::Waiting(_)));
+    }
+
+    #[test]
+    fn smtp_retries_a_failed_setup_but_not_a_lost_submission_confirmation() {
+        use super::{smtp_failure, Delivery};
+        use lettre::transport::smtp::{client::SmtpConnection, extension::ClientId};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::time::Duration;
+
+        let timeout = Some(Duration::from_secs(5));
+        let now = 123;
+        // A loopback server whose connection closes without a greeting. No email was offered.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || drop(listener.accept().unwrap()));
+        let err = SmtpConnection::connect(addr, timeout, &ClientId::default(), None, None).err().unwrap();
+        server.join().unwrap();
+        assert_eq!(smtp_failure(&err, false, now), Delivery::Waiting(now + 60_000));
+
+        // Exercise the real lettre submit path with and without a final reply after DATA.
+        for (reply, expected) in [
+            ("", Delivery::Review),
+            ("451 Try again later\r\n", Delivery::Waiting(now + 60_000)),
+            ("550 Rejected\r\n", Delivery::Failed),
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(timeout).unwrap();
+                let mut stream = BufReader::new(stream);
+                stream.get_mut().write_all(b"220 localhost\r\n").unwrap();
+                let mut line = String::new();
+                for (command, reply) in [
+                    ("EHLO", "250 localhost\r\n"),
+                    ("MAIL FROM:", "250 Sender OK\r\n"),
+                    ("RCPT TO:", "250 Recipient OK\r\n"),
+                    ("DATA", "354 End with a dot\r\n"),
+                ] {
+                    line.clear();
+                    stream.read_line(&mut line).unwrap();
+                    assert!(line.starts_with(command), "{line}");
+                    stream.get_mut().write_all(reply.as_bytes()).unwrap();
+                }
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).unwrap() > 0);
+                    if line == ".\r\n" { break; }
+                }
+                stream.get_mut().write_all(reply.as_bytes()).unwrap();
+            });
+            let email = lettre::Message::builder()
+                .from("me@example.com".parse().unwrap())
+                .to("you@example.com".parse().unwrap())
+                .body(String::from("Body"))
+                .unwrap();
+            let mut conn = SmtpConnection::connect(addr, timeout, &ClientId::default(), None, None).unwrap();
+            let err = conn.send(email.envelope(), &email.formatted()).unwrap_err();
+            server.join().unwrap();
+            assert_eq!(smtp_failure(&err, true, now), expected);
+        }
+    }
+
+    #[test]
+    fn queued_submission_identity_includes_transport_but_excludes_secrets() {
+        use super::{submission_id, Account};
+        let account = Account {
+            display_name: "Sender".into(),
+            email: "sender@example.com".into(),
+            username: "sender".into(),
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            ..Default::default()
+        };
+        let id = submission_id(&account);
+        let mut edited = account.clone();
+        edited.email.push('x');
+        assert_ne!(super::account_id(&edited), super::account_id(&account));
+        edited.email.pop();
+        edited.use_oauth = !account.use_oauth;
+        assert_eq!(super::account_id(&edited), super::account_id(&account));
+        let mut changed = account.clone();
+        changed.password = "replacement".into();
+        changed.oauth_refresh_token = "new-token".into();
+        changed.oauth_client_secret = "new-client-secret".into();
+        assert_eq!(submission_id(&changed), id);
+        let mut google = Account { use_oauth: true, google_sub: "first".into(), ..account.clone() };
+        let first = submission_id(&google);
+        google.oauth_refresh_token = "renewed".into();
+        assert_eq!(submission_id(&google), first);
+        google.google_sub = "second".into();
+        assert_ne!(submission_id(&google), first);
+        for changed in [
+            Account { username: "other".into(), ..account.clone() },
+            Account { smtp_host: "relay.example.com".into(), ..account.clone() },
+            Account { smtp_port: 587, ..account.clone() },
+            Account { display_name: "Other".into(), ..account.clone() },
+            Account { use_oauth: !account.use_oauth, ..account.clone() },
+        ] {
+            assert_ne!(submission_id(&changed), id);
+        }
+    }
+
+    #[test]
+    fn select_requires_a_valid_uid_epoch() {
+        assert_eq!(super::selected_validity(&["* OK [UIDVALIDITY 45] current".into()]), Some(45));
+        assert_eq!(super::selected_validity(&["* OK [UIDNEXT 12]".into()]), None);
+        assert_eq!(super::selected_validity(&["* OK [UIDVALIDITY 0]".into()]), None);
+    }
+
+    #[test]
     fn copied_people_are_read() {
         let raw = b"From: A <a@x.pl>\r\nTo: b@x.pl\r\nCc: \"Lis, Ewa\" <c@x.pl>,\r\n =?UTF-8?Q?D=C5=BA?= <d@x.pl>\r\nSubject: s\r\n\r\nbody\r\n";
         let m = super::parse(raw, false, false).unwrap();
-        assert_eq!((m.to.as_str(), m.cc.as_str()), ("b@x.pl", "Lis Ewa <c@x.pl>, Dź <d@x.pl>"));
+        assert_eq!(m.to, "b@x.pl");
+        assert_eq!(crate::model::people_in(&m.cc), [
+            ("Lis Ewa".into(), "c@x.pl".into()),
+            ("Dź".into(), "d@x.pl".into()),
+        ]);
+    }
+
+    #[test]
+    fn incoming_parenthesized_name_does_not_hide_other_recipients() {
+        let raw = b"From: a@example.org\r\nTo: \"Anna (HR)\" <anna@example.org>, me@example.org\r\nSubject: s\r\n\r\nbody\r\n";
+        let mail = super::parse(raw, false, false).unwrap();
+        let recipients = super::recipient_mailboxes(&mail.to).unwrap();
+        assert_eq!(recipients[0].name.as_deref(), Some("Anna (HR)"));
+        assert_eq!(recipients[1].email.to_string(), "me@example.org");
+    }
+
+    #[test]
+    fn sender_is_built_from_address_and_independent_display_name() {
+        let out = super::Outgoing { id: 1, to: "other@example.org".into(), cc: String::new(), subject: "Hello".into(), body: "text".into(), html: None, inline: vec![], files: vec![] };
+        for name in ["", "me@example.org", "Doe, Jane (HR)", "Jane Doe"] {
+            let acc = crate::model::Account { email: "me@example.org".into(), display_name: name.into(), ..Default::default() };
+            let wire = String::from_utf8(super::build_email(&acc, &out).unwrap().formatted()).unwrap();
+            let parsed = super::parse(wire.as_bytes(), false, false).unwrap();
+            assert_eq!(parsed.from_addr, "me@example.org");
+            let expected = if name.is_empty() { "me@example.org" } else { name };
+            assert_eq!(parsed.from_name, expected);
+        }
     }
 
     #[test]

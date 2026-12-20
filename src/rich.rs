@@ -379,7 +379,7 @@ pub fn highlight(text: &str, wrap_width: f32, text_colour: Color32) -> LayoutJob
 /// the message is scaled down to `DEFAULT_WIDTH` if it is wider.
 pub fn store_picture(png_or_file: &[u8], ext: &str) -> Option<(String, String, u32)> {
     let (w, _) = image::ImageReader::new(std::io::Cursor::new(png_or_file)).with_guessed_format().ok()?.into_dimensions().ok()?;
-    let file = crate::model::cache_put(png_or_file, ext);
+    let file = crate::model::cache_put_checked(png_or_file, ext).ok()?;
     let cid = format!("obraz-{}@poczta", crate::share::new_token().get(..12).unwrap_or("x").to_string());
     Some((cid, file, w.min(DEFAULT_WIDTH).max(16)))
 }

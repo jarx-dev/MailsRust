@@ -79,6 +79,11 @@ Formatujesz w trakcie pisania, bez sięgania po pasek narzędzi.
 - **Markdown podczas pisania:** `**pogrubienie**`, `*kursywa*`, `` `kod` ``, listy i nagłówki od razu
   zamieniają się w formatowanie, a wiadomość wychodzi jako zwykły HTML.
 - **@wzmianki:** wpisz **@** i imię, żeby wybrać osobę z książki adresowej; trafia od razu do „Do”.
+- **Szablony** otworzysz skrótem **Ctrl+Shift+T**. Możesz przypisać szablon do konta i wstawić np. `{first_name}`, `{my_name}` lub `{date}`. W tym samym oknie ustawisz domeny, poza którymi Poczta ma ostrzegać przed wysyłką.
+- **Cofnij wysyłkę** przez 10 sekund, aby przenieść wiadomość do szkiców. Możesz też wybrać **Zaplanuj wysyłkę**. Termin jest lokalny. Jeśli Poczta jest wyłączona, podejmie próbę po uruchomieniu. Po awarii sprawdź Skrzynkę nadawczą i Wysłane przed ponowną wysyłką. Dla ochrony cytowanej korespondencji korekta AI jest wyłączona w ponownie otwartych szkicach.
+- **Załączniki** są kopiowane na komputerze przy zapisie szkicu lub dodaniu do kolejki. Aby wysłać nowszą wersję dokumentu, zastąp załącznik w edytorze.
+- **Wysyłka niepotwierdzona** oznacza, że serwer mógł przyjąć wiadomość. Sprawdź Wysłane przed ponowną próbą. Dotyczy to też wiadomości pozostawionych w skrzynce nadawczej przez starszą wersję Poczty.
+- Po powrocie do starszej wersji wiadomości z kolejki mogą trafić do Szkiców i utracić termin wysyłki. Przed ponownym zaplanowaniem sprawdź Wysłane.
 - Obrazki w treści i osobny podpis dla każdego konta. Po zalogowaniu przez Google podpis synchronizuje się z Gmailem. Przy logowaniu hasłem możesz pobrać podpis oznaczony przez inny program pocztowy w ostatnich wysłanych wiadomościach. W ustawieniach konta możesz też wkleić sformatowany podpis lub kod HTML, edytować go jak wiadomość i osadzić zdjęcie. Zapis własnego podpisu wyłącza automatyczną synchronizację podpisu.
 
 ### Zaproszenia, kalendarz i czat Google

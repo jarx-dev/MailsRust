@@ -4,7 +4,33 @@ impl MailApp {
     /// Speed test (POCZTA_BENCH): goes through messages one after another, searches, comes
     /// back, as a person would, and writes the measured times to the log every 3 seconds.
     pub(super) fn bench_step(&mut self, ctx: &egui::Context) {
-        if std::env::var("POCZTA_BENCH").is_err() || self.loading.is_some() {
+        if self.loading.is_some() {
+            return;
+        }
+        if crate::prof::reader_on() {
+            if self.module != Module::Mail {
+                return;
+            }
+            if self.opened.elapsed() < std::time::Duration::from_secs(3) {
+                ctx.request_repaint_after(std::time::Duration::from_secs(3).saturating_sub(self.opened.elapsed()));
+                return;
+            }
+            let ids = crate::prof::reader_needs_ids().then(|| {
+                let selected = self.selected;
+                self.visible_ids().into_iter().filter(|&id| Some(id) != selected && self.msg(id).is_some_and(|m| !m.partial))
+                    .take(crate::prof::READER_LIMIT).collect::<Vec<_>>()
+            });
+            if let Some(id) = crate::prof::reader_step(ctx, ids) {
+                self.actions.push(Action::Show(id));
+            }
+            crate::prof::reader_report(
+                |id| self.msg(id).cloned(),
+                || self.db.as_ref().map(|db| db.reader()),
+                || self.visible_ids(),
+            );
+            return;
+        }
+        if !crate::prof::legacy_bench_on() {
             return;
         }
         ctx.request_repaint();
@@ -23,6 +49,28 @@ impl MailApp {
             _ => {}
         }
 
+    }
+
+    pub(super) fn bench_present(&self, ctx: &egui::Context) {
+        let Some(id) = self.selected.filter(|&id| crate::prof::reader_awaiting_content(id)) else { return };
+        let Some(m) = self.msg(id).filter(|m| !m.partial && !m.on_disk) else {
+            crate::prof::reader_present(ctx, None);
+            return;
+        };
+        let ready = if m.html_path.is_empty() {
+            (self.read_painted == Some(id)).then_some("plain")
+        } else if std::env::var_os("POCZTA_BLITZ").is_some() {
+            (self.read_painted == Some(id)).then_some("blitz")
+        } else if self.mail_view.content_failed(id) {
+            // A fallback renderer is a different workload from WebView2.
+            crate::prof::reader_content_error(id, ctx);
+            return;
+        } else {
+            self.mail_view.bench_content_ready(id).then_some("webview2")
+        };
+        if ready.is_some() {
+            crate::prof::reader_present(ctx, ready);
+        }
     }
 
     /// The number of unread messages in the inbox on the program's icons: the tray icon (with
@@ -157,7 +205,12 @@ impl MailApp {
         // changes happen quietly in the background.
         let syncing = self.receiving && !self.quiet_sync;
         // (English variants: the texts of sync.rs and contacts_ui.rs, "First …", "Enter …", "… failed")
-        let problem = ["nie powiodło", "Najpierw", "Wpisz", "failed", "First ", " first", "Enter "].iter().any(|w| self.status.contains(w));
+        let problem = self.status == t!("core.outbox.review").as_ref()
+            || self.status == t!("core.sync.incomplete").as_ref()
+            || self.queue_save_error
+            || self.status == t!("core.outbox.failed").as_ref()
+            || self.status == t!("core.outbox.unreadable").as_ref()
+            || ["nie powiodł", "Najpierw", "Wpisz", "failed", "First ", " first", "Enter "].iter().any(|w| self.status.contains(w));
         let keep = if problem { 8.0 } else { 4.0 };
         let age = now - self.status_at;
         if !syncing && (self.status.is_empty() || age > keep) {
@@ -211,6 +264,13 @@ impl MailApp {
             let text = f.bytes().ok().and_then(|b| String::from_utf8(b).ok());
             match text.as_deref().and_then(crate::oauth::parse_client_json) {
                 Some((id, secret)) => {
+                    let old_mailbox = net::account_id(&self.store.account);
+                    if let Some(edit) = &mut self.account_edit {
+                        edit.oauth_client_id.clone_from(&id);
+                        edit.oauth_client_secret.clone_from(&secret);
+                        edit.use_oauth = true;
+                        if edit.imap_host.is_empty() { edit.use_gmail(); }
+                    }
                     let a = &mut self.store.account;
                     a.oauth_client_id = id;
                     a.oauth_client_secret = secret;
@@ -219,6 +279,7 @@ impl MailApp {
                         a.use_gmail();
                     }
                     self.oauth_setup = false;
+                    self.detach_changed_mailbox(0, &old_mailbox);
                     self.account_open = true;
                     self.set_status(t!("ui.window.google_file_loaded"));
                 }
@@ -286,6 +347,9 @@ impl MailApp {
     /// (about 170 MB), so the email is there at once when the window comes back.
     pub(super) fn background_memory(&mut self, ctx: &egui::Context) {
         let minimized = self.in_background(ctx);
+        if minimized {
+            self.read_timer = super::reading::retained_read_timer(self.read_timer, self.selected);
+        }
         if self.loading.is_some() {
             return;
         }
@@ -323,7 +387,7 @@ impl MailApp {
             }
             crate::diag::log(format!("key from the email view: {k}"));
             if k == "delete" && self.module == Module::Mail {
-                if let Some(id) = self.selected {
+                if let Some(id) = self.selected.filter(|id| self.mail_view.shown() == Some(*id) && !self.sending.contains(id)) {
                     self.actions.push(Action::Delete(id));
                 }
             }
@@ -372,7 +436,7 @@ impl MailApp {
             return;
         }
         if let Some(id) = self.selected {
-            if del {
+            if del && !self.sending.contains(&id) {
                 self.actions.push(Action::Delete(id));
             }
             if r {

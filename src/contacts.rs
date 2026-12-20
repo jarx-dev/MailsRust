@@ -1,7 +1,7 @@
 //! Address suggestions while writing: everyone found in the mailbox (senders, and the people
 //! you wrote to), best first. People you wrote to yourself count more than senders.
 
-use crate::model::{split_address, Folder, Message};
+use crate::model::{Folder, Message};
 use eframe::egui::{self, Align2, FontId, Key, Modifiers, Sense, Ui, Vec2};
 use std::collections::HashMap;
 
@@ -34,13 +34,7 @@ impl Contact {
         if !self.members.is_empty() {
             return self.members.join(", ");
         }
-        // (a name the sending side can't read back as one recipient, e.g. „Kowalski, Jan”: the address alone)
-        let full = format!("{} <{}>", self.name, self.addr);
-        if self.name.is_empty() || self.name.eq_ignore_ascii_case(&self.addr) || self.name.contains([',', ';']) || full.parse::<lettre::message::Mailbox>().is_err() {
-            self.addr.clone()
-        } else {
-            full
-        }
+        crate::net::mailbox_text(&self.name, &self.addr)
     }
 
     /// How it shows in a list of suggestions: the name (or the address), then the address (or
@@ -111,11 +105,7 @@ pub fn collect(msgs: &[Message], me: &str) -> Vec<Contact> {
         let fresh = 1.0 / (1.0 + age_days / 365.0);
         match m.folder {
             Folder::Sent | Folder::Outbox | Folder::Drafts => {
-                for part in m.to.split(',').chain(m.cc.split(',')) {
-                    if part.trim().is_empty() {
-                        continue;
-                    }
-                    let (n, a) = split_address(part);
+                for (n, a) in [&m.to, &m.cc].into_iter().flat_map(|list| crate::model::people_in(list)) {
                     add(&n, &a, 4.0 * fresh);
                 }
             }
