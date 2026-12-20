@@ -11,16 +11,22 @@
 //!   (file:// addresses) until sending, when they are put inside the email.
 
 use eframe::egui;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 pub enum Msg {
     SignatureReplaced(bool),
+    Templates,
+    SnapshotFailed,
+    Snapshot(u64),
+    InitialHtml(String),
+    TemplateInserted { subject: String, ok: bool },
     /// the content now: formatted and as plain text
     Html { html: String, text: String, signature_edited: bool },
     /// a picture pasted or dropped (data: address)
     Img { data: String },
+    ImageReadFailed,
     /// text in Markdown pasted, to be turned into formatting
     Md { text: String },
     /// „Popraw z AI”: the written part (pictures as [[obrazek-N]]) to correct in a style
@@ -84,6 +90,32 @@ pub fn pick_files(_: Option<isize>, _: bool) -> Vec<String> {
     vec![]
 }
 
+// WebView2 may release the completion handler without a result. Deliver the
+// same failure as a script exception, exactly once, including submission errors.
+fn completion<F: Fn(String)>(callback: F) -> impl Fn(String) {
+    struct Handler<F: Fn(String)>(AtomicBool, F);
+    impl<F: Fn(String)> Handler<F> {
+        fn finish(&self, result: String) {
+            if !self.0.swap(true, Ordering::AcqRel) { (self.1)(result); }
+        }
+    }
+    impl<F: Fn(String)> Drop for Handler<F> {
+        fn drop(&mut self) { self.finish(String::new()); }
+    }
+    let handler = Handler(AtomicBool::new(false), callback);
+    move |result| handler.finish(result)
+}
+
+#[test]
+fn body_of_dropped_editor_callback_fails_once() {
+    let answers = std::cell::RefCell::new(Vec::new());
+    drop(completion(|s| answers.borrow_mut().push(s)));
+    let success = completion(|s| answers.borrow_mut().push(s));
+    success("ok".into());
+    drop(success);
+    assert_eq!(answers.into_inner(), ["", "ok"]);
+}
+
 pub struct ComposeView {
     view: wry::WebView,
     _context: wry::WebContext,
@@ -94,8 +126,8 @@ pub struct ComposeView {
     /// the app asks the page for news a few times a second: how many times it asked, how
     /// many answers came back, and whether an answer is on its way
     asked: u64,
-    done: Arc<AtomicU64>,
     in_flight: Arc<AtomicBool>,
+    inserting: Arc<AtomicUsize>,
     last_ask: std::time::Instant,
     ctx: egui::Context,
 }
@@ -251,7 +283,9 @@ impl ComposeView {
                     return false;
                 }
                 // (not in a test run: a quoted mail can navigate by itself)
-                if !crate::unseen() && (url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")) {
+                if !crate::unseen() && std::env::var_os("POCZTA_OFFLINE").is_none()
+                    && (url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:"))
+                {
                     let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).spawn();
                 }
                 false
@@ -284,8 +318,8 @@ impl ComposeView {
             last: None,
             visible: false,
             asked: 0,
-            done: Arc::new(AtomicU64::new(0)),
             in_flight: Arc::new(AtomicBool::new(false)),
+            inserting: Arc::default(),
             last_ask: std::time::Instant::now(),
             ctx,
         })
@@ -294,32 +328,43 @@ impl ComposeView {
     /// Asks the page what happened since last time (typing, pasted pictures, Markdown), a few
     /// times a second. `now`: right away (e.g. before sending).
     pub fn poll(&mut self, now: bool) {
-        if self.in_flight.load(Ordering::Relaxed) || (!now && self.last_ask.elapsed() < std::time::Duration::from_millis(150)) {
+        if self.inserting.load(Ordering::Acquire) != 0 || self.in_flight.load(Ordering::Relaxed) || (!now && self.last_ask.elapsed() < std::time::Duration::from_millis(150)) {
             return;
         }
         self.asked += 1;
         let seq = self.asked;
         self.last_ask = std::time::Instant::now();
         self.in_flight.store(true, Ordering::Relaxed);
-        let (tx, done, flight, ctx) = (self.tx.clone(), self.done.clone(), self.in_flight.clone(), self.ctx.clone());
-        let asked = self.view.evaluate_script_with_callback("window.pzTake ? window.pzTake() : '[]'", move |answer: String| {
+        let (tx, flight, ctx) = (self.tx.clone(), self.in_flight.clone(), self.ctx.clone());
+        let script = if now { "window.pzTake ? window.pzTake(true) : '[]'" } else { "window.pzTake ? window.pzTake() : '[]'" };
+        let _ = self.view.evaluate_script_with_callback(script, completion(move |answer: String| {
             // the answer is the page's text, written as JSON
             let list = serde_json::from_str::<String>(&answer)
                 .ok()
                 .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
                 .unwrap_or_default();
+            let ready = list.iter().any(|v| v["t"].as_str() == Some("html"));
+            let reading = list.iter().any(|v| v["t"].as_str() == Some("reading"));
             for v in list {
                 let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
                 let msg = match v["t"].as_str() {
                     Some("html") => Msg::Html { html: s("html"), text: s("text"), signature_edited: v["signatureEdited"].as_bool().unwrap_or(false) },
+                    Some("initial") => Msg::InitialHtml(s("html")),
                     Some("img") => Msg::Img { data: s("data") },
+                    Some("img-error") => Msg::ImageReadFailed,
                     Some("md") => Msg::Md { text: s("text") },
+                    Some("templates") => Msg::Templates,
                     Some("ai") => Msg::Ai { style: s("style"), html: s("html") },
                     Some("cc") => Msg::Cc { addr: s("addr") },
                     Some("to") => Msg::To { addr: s("addr") },
                     // a pasted link: its page's title is fetched meanwhile
                     Some("link") => {
                         let (url, n, tx, ctx) = (s("url"), v["n"].as_u64().unwrap_or(0), tx.clone(), ctx.clone());
+                        if std::env::var_os("POCZTA_OFFLINE").is_some() {
+                            let _ = tx.send(Msg::Title { n, title: String::new() });
+                            ctx.request_repaint();
+                            continue;
+                        }
                         std::thread::spawn(move || {
                             let _ = tx.send(Msg::Title { n, title: crate::net::page_title(&url).unwrap_or_default() });
                             ctx.request_repaint();
@@ -330,23 +375,21 @@ impl ComposeView {
                 };
                 let _ = tx.send(msg);
             }
-            done.store(seq, Ordering::Relaxed);
+            if now && !reading {
+                let _ = tx.send(if ready { Msg::Snapshot(seq) } else { Msg::SnapshotFailed });
+            }
             flight.store(false, Ordering::Relaxed);
             ctx.request_repaint();
-        });
-        if asked.is_err() {
-            self.in_flight.store(false, Ordering::Relaxed);
-        }
+        }));
     }
 
     /// The number the next question will have (to wait for its answer).
-    pub fn next_question(&self) -> u64 {
-        self.asked + 1
+    pub fn resume_editing(&self) {
+        let _ = self.view.evaluate_script("document.getElementById('pz-ed')?.removeAttribute('inert')");
     }
 
-    /// The last question answered.
-    pub fn answered(&self) -> u64 {
-        self.done.load(Ordering::Relaxed)
+    pub fn next_question(&self) -> u64 {
+        self.asked + 1
     }
 
     /// Shows the editor over `rect` of the message window (None: hidden, e.g. while a list of
@@ -430,27 +473,46 @@ impl ComposeView {
     pub fn replace_signature(&self, html: Option<String>) -> bool {
         let js = format!("window.pzSignature({})", serde_json::json!(html));
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        self.view.evaluate_script_with_callback(&js, move |answer| {
+        self.view.evaluate_script_with_callback(&js, completion(move |answer| {
             let _ = tx.send(Msg::SignatureReplaced(answer == "true"));
             ctx.request_repaint();
-        }).is_ok()
+        })).is_ok()
     }
 
     /// Ask for one snapshot on Save, even if the last keystroke hasn't been polled.
     pub fn read_signature(&self, done: impl Fn(String) + Send + 'static) -> bool {
-        self.view.evaluate_script_with_callback("window.pzReadSignature?.()", done).is_ok()
+        self.view.evaluate_script_with_callback("window.pzReadSignature?.()", completion(done)).is_ok()
+    }
+
+    fn insert_content(&self, script: &str) {
+        let (counter, tx, ctx) = (self.inserting.clone(), self.tx.clone(), self.ctx.clone());
+        counter.fetch_add(1, Ordering::Relaxed);
+        let _ = self.view.evaluate_script_with_callback(script, completion(move |answer| {
+            if answer != "true" { let _ = tx.send(Msg::ImageReadFailed); }
+            counter.fetch_sub(1, Ordering::Release);
+            ctx.request_repaint();
+        }));
     }
 
     /// Puts formatted text in at the cursor.
     pub fn insert_html(&self, html: &str) {
         let js = format!("window.pzInsertHtml({})", serde_json::to_string(html).unwrap_or_default());
-        let _ = self.view.evaluate_script(&js);
+        self.insert_content(&js);
+    }
+
+    pub fn insert_template(&self, html: &str, subject: String) -> bool {
+        let js = format!("window.pzInsertTemplate({})", serde_json::json!(html));
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.view.evaluate_script_with_callback(&js, completion(move |answer| {
+            let _ = tx.send(Msg::TemplateInserted { subject: subject.clone(), ok: answer == "true" });
+            ctx.request_repaint();
+        })).is_ok()
     }
 
     /// Puts a picture (a file on disk) in at the cursor, `width` wide.
     pub fn insert_image(&self, path: &str, width: u32) {
         let js = format!("window.pzInsertImg({}, {width})", serde_json::to_string(&file_url(path)).unwrap_or_default());
-        let _ = self.view.evaluate_script(&js);
+        self.insert_content(&js);
     }
 }
 
@@ -468,6 +530,12 @@ pub fn save_data_image(data: &str) -> Option<(String, u32)> {
 /// The written message ready to send: pictures from disk (and any data: pictures) put inside
 /// the email under content ids. Returns the HTML and (content id, file) for each picture.
 pub fn to_email(html: &str) -> (String, Vec<(String, String)>) {
+    convert_email(html, false).unwrap_or_default()
+}
+
+type EmailHtml = (String, Vec<(String, String)>);
+
+pub fn convert_email(html: &str, require_images: bool) -> std::io::Result<EmailHtml> {
     use base64::Engine;
     let mut out = String::with_capacity(html.len());
     let mut inline: Vec<(String, String)> = Vec::new();
@@ -496,11 +564,15 @@ pub fn to_email(html: &str) -> (String, Vec<(String, String)>) {
         // only a picture tag's own src (escaped text such as `&lt;img src="…"` is not a picture),
         // and from disk only the app's own cache: a quoted or agent-written message must not be
         // able to name any other file to be sent along
-        let in_img = match (lt, gt) {
+        let in_img = rest.as_bytes()[..i].last().is_some_and(u8::is_ascii_whitespace) && match (lt, gt) {
             (Some(lt), gt) if gt.is_none_or(|g| g < lt) => out[lt..].get(..4).is_some_and(|t| t.eq_ignore_ascii_case("<img")),
             _ => false,
         };
-        let replaced = if in_img && (url.starts_with("file:///") || url.starts_with("data:image/")) {
+        if !in_img {
+            rest = after;
+            continue;
+        }
+        let replaced = if url.starts_with("file:///") || url.starts_with("data:image/") {
             if let Some(cid) = seen.get(url) {
                 Some(cid.clone())
             } else {
@@ -514,10 +586,14 @@ pub fn to_email(html: &str) -> (String, Vec<(String, String)>) {
                             "jpeg" | "jpg" => "jpg",
                             "gif" => "gif",
                             "webp" => "webp",
+                            "avif" => "avif",
+                            "bmp" => "bmp",
+                            "tiff" => "tiff",
                             _ => return None,
                         };
-                        let bytes = base64::engine::general_purpose::STANDARD.decode(b.trim()).ok()?;
-                        Some(crate::model::cache_put(&bytes, ext)).filter(|f| std::path::Path::new(f).is_file())
+                        let compact: String = b.split_ascii_whitespace().collect();
+                        let bytes = base64::engine::general_purpose::STANDARD.decode(compact).ok()?;
+                        crate::model::cache_put_checked(&bytes, ext).ok()
                     })
                 };
                 file.map(|f| {
@@ -532,14 +608,17 @@ pub fn to_email(html: &str) -> (String, Vec<(String, String)>) {
         };
         match replaced {
             Some(cid) => push(&mut out, &format!("cid:{cid}"), &mut lt, &mut gt),
-            None if in_img && url.starts_with("file:") => {}
+            None if require_images && url.starts_with("file:") => {
+                return Err(std::io::Error::other("Missing embedded image"));
+            }
+            None if url.starts_with("file:") => {}
             None => push(&mut out, url, &mut lt, &mut gt),
         }
         rest = &after[end..];
     }
     out.push_str(rest);
     let out = out.replace(" pz-sel", "").replace("class=\"pz-sel\"", "");
-    (format!("<div class=\"pz-message\" style=\"font-family:'Segoe UI',Arial,sans-serif;font-size:14px;color:#222\">{out}</div>"), inline)
+    Ok((format!("<div class=\"pz-message\" style=\"font-family:'Segoe UI',Arial,sans-serif;font-size:14px;color:#222\">{out}</div>"), inline))
 }
 
 /// A file in the app's cache, where every picture of the editor, a signature and received mail
@@ -549,6 +628,14 @@ fn in_cache(path: &str) -> bool {
         (Ok(f), Ok(dir)) => f.starts_with(dir) && f.is_file(),
         _ => false,
     }
+}
+
+/// Older mail caches may contain images from nested .eml attachments.
+/// A conflicting ID is not a safe basis for forwarding either file.
+pub(crate) fn inline_file<'a>(inline: &'a [(String, String)], id: &str) -> Option<&'a str> {
+    let mut files = inline.iter().filter(|(cid, _)| cid.eq_ignore_ascii_case(id)).map(|(_, file)| file.as_str());
+    let first = files.next()?;
+    files.all(|file| file == first).then_some(first)
 }
 
 /// Pictures of another message shown from their files (cid: → file://), for quoting it.
@@ -562,7 +649,7 @@ pub fn show_cids(html: &str, inline: &[(String, String)]) -> String {
         if el.name() != "img" { continue }
         for (name, value) in &mut el.attrs {
             if &*name.local != "src" || !value.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:")) { continue }
-            if let Some((_, file)) = inline.iter().find(|(cid, _)| cid.eq_ignore_ascii_case(&value[4..])) {
+            if let Some(file) = inline_file(inline, &value[4..]) {
                 *value = file_url(file).into();
                 changed = true;
             }
@@ -576,21 +663,22 @@ pub fn body_of(html: &str) -> String {
     // ASCII only: full lowercasing changes byte lengths (İ, the Kelvin sign) and the cuts below would miss
     // a char boundary
     let lower = html.to_ascii_lowercase();
-    let mut inner = match (lower.find("<body"), lower.rfind("</body>")) {
+    let (mut inner, head) = match (lower.find("<body"), lower.rfind("</body>")) {
         (Some(a), Some(b)) if a < b => {
             let start = lower[a..].find('>').map(|x| a + x + 1).unwrap_or(a);
-            html[start..b].to_string()
+            (html[start..b].to_string(), &html[..a])
         }
-        _ => html.to_string(),
+        _ => (html.to_string(), ""),
     };
-    // the email's own look stays (its styles), its scripts don't
+    // Styles already inside a saved fragment stay there. Import only the styles before <body>.
     let styles: String = {
+        let lower = &lower[..head.len()];
         let mut s = String::new();
         let mut from = 0;
         while let Some(i) = lower[from..].find("<style") {
             let a = from + i;
             let Some(e) = lower[a..].find("</style>") else { break };
-            s.push_str(&html[a..a + e + 8]);
+            s.push_str(&head[a..a + e + 8]);
             from = a + e + 8;
         }
         s
@@ -602,6 +690,25 @@ pub fn body_of(html: &str) -> String {
         inner.replace_range(a..b, "");
     }
     format!("{styles}{inner}")
+}
+
+#[test]
+fn body_of_preserves_styles_without_duplicating_a_saved_quote() {
+    let svg = r#"<img src="data:image/svg+xml,%3Csvg%2F%3E">"#;
+    assert!(convert_email(svg, true).unwrap().0.contains(svg));
+    assert!(convert_email(r#"<p>Type src="</p><img src="file:///C:/missing.png">"#, true).is_err());
+    assert_eq!(convert_email("<img src=\"data:image/png;base64,YQ\n==\">", true).unwrap().1.len(), 1);
+    let (_, inline) = convert_email(r#"<img data-src="data:image/svg+xml,unused" src="data:image/png;base64,YQ==">"#, true).unwrap();
+    assert_eq!(inline.len(), 1);
+    let (_, inline) = convert_email(r#"<img src="data:image/avif;base64,AAAAIGZ0eXBhdmlm">"#, true).unwrap();
+    assert!(inline[0].1.ends_with(".avif"));
+    assert!(convert_email(r#"<img src="file:///C:/missing-private-path.png">"#, true).is_err());
+    let style = "<style>p{color:inherit}</style>";
+    let sent = format!(r#"<html><head><style>body{{margin:0}}</style></head><body><div class="pz-message"><p>Own text</p><div class="pz-quote">{style}<p>Quoted text</p></div></div></body></html>"#);
+    let fragment = body_of(&sent);
+    assert!(fragment.starts_with("<style>body{margin:0}</style>"));
+    assert_eq!(fragment.matches(style).count(), 1);
+    assert_eq!(body_of(&fragment), fragment);
 }
 
 fn esc(s: &str) -> String {
@@ -710,10 +817,18 @@ window.addEventListener('focus',function(){{var at=Date.now();setTimeout(functio
 const ed=document.getElementById('pz-ed'),bar=document.getElementById('pz-bar'),box=document.getElementById('pz-img'),handle=document.getElementById('pz-handle'),cols=document.getElementById('pz-colors');
 const MAXW={maxw},signatureMode={signature_mode};
 try{{document.execCommand('styleWithCSS',false,true);document.execCommand('defaultParagraphSeparator',false,'div');}}catch(e){{}}
-let Q=[];
+let Q=[],reading=0;
+// Our sent HTML wraps the whole field. Restore its signature and quote as separate children.
+const isStyle=n=>n.nodeType===1&&n.tagName==='STYLE';
+for(;;){{
+ const nodes=Array.from(ed.childNodes).filter(n=>!isStyle(n)&&n.nodeType!==8&&(n.nodeType!==3||n.textContent.trim()));
+ const wrapper=nodes[0];
+ if(nodes.length!==1||wrapper.nodeType!==1||!wrapper.classList.contains('pz-message'))break;
+ wrapper.replaceWith(...wrapper.childNodes);
+}}
 function post(o){{if(o.t==='html')Q=Q.filter(x=>x.t!=='html');Q.push(o);}}
 window.pzDrag=function(on){{document.getElementById('pz-drop').style.display=on?'flex':'none';}};
-window.pzTake=function(){{const q=Q;Q=[];return JSON.stringify(q);}};
+window.pzTake=function(fresh){{if(fresh){{ed.inert=true;sync();}}const q=Q;Q=[];if(reading)q.push({{t:'reading'}});return JSON.stringify(q);}};
 // (the invisible space that keeps typing out of a formatted word, see mdType, is not sent: taken out
 // of the written part (the start of the html), not of the signature or the quoted mail)
 const ZW=String.fromCharCode(8203),noZw=x=>x.split(ZW).join('');
@@ -726,6 +841,7 @@ function signatureContent(){{
  return copy.innerHTML;
 }}
 ed.querySelectorAll('.pz-sig,.pz-quote,blockquote').forEach(x=>x.setAttribute('spellcheck','false'));
+if(!signatureMode)Q.push({{t:'initial',html:ed.innerHTML}});
 let automaticSig=signatureContent();
 function sync(){{if(signatureMode)return;let h=ed.innerHTML;if(ownNodes().some(x=>x.textContent.includes(ZW))){{const d=ownHtml(),o=d.innerHTML;
  if(h.startsWith(o)){{const w=document.createTreeWalker(d,NodeFilter.SHOW_TEXT);for(let x;(x=w.nextNode());)x.data=noZw(x.data);h=d.innerHTML+h.slice(o.length);}}}}
@@ -749,8 +865,26 @@ function restore(){{ed.focus();if(saved){{const s=getSelection();s.removeAllRang
 document.addEventListener('selectionchange',saveSel);
 ed.addEventListener('input',()=>{{sync();place();}});
 function fitWidth(){{return Math.max(80,ed.clientWidth-40);}}
-window.pzInsertHtml=function(h){{restore();document.execCommand('insertHTML',false,h);sync();}};
-window.pzInsertImg=function(src,w){{restore();w=Math.min(w,MAXW,fitWidth());document.execCommand('insertHTML',false,'<img src="'+src+'" width="'+w+'" style="width:'+w+'px;max-width:100%;height:auto"><br>');sync();}};
+window.pzInsertHtml=function(h){{const paused=ed.inert;ed.inert=false;try{{restore();const ok=ed.isContentEditable&&document.execCommand('insertHTML',false,h);sync();return ok;}}finally{{ed.inert=paused;}}}};
+window.pzInsertTemplate=function(h){{
+ restore();
+ const s=getSelection(), blocked=Array.from(ed.querySelectorAll('.pz-sig,.pz-quote,.pz-quote-head,.pz-unverified,blockquote'));
+ const range=s.rangeCount?s.getRangeAt(0):null;
+ const tail=Array.from(ed.childNodes).find(isTail);
+ const own=document.createRange();
+ own.selectNodeContents(ed);
+ if(tail)own.setEndBefore(tail);
+ if(!range||!ed.contains(range.commonAncestorContainer)||blocked.some(n=>range.intersectsNode(n))
+    ||range.compareBoundaryPoints(Range.END_TO_END,own)>0){{
+  const fresh=document.createRange(), first=Array.from(ed.childNodes).find(n=>blocked.includes(n));
+  const line=document.createElement('div');line.append(document.createElement('br'));
+  ed.insertBefore(line,first||ed.firstChild);fresh.selectNodeContents(line);fresh.collapse(true);
+  s.removeAllRanges();s.addRange(fresh);
+ }}
+ const ok=ed.isContentEditable&&document.execCommand('insertHTML',false,h);sync();return ok;
+}};
+ed.addEventListener('keydown',e=>{{if(!signatureMode&&e.ctrlKey&&e.shiftKey&&!e.altKey&&e.code==='KeyT'&&!e.isComposing){{e.preventDefault();post({{t:'templates'}});}}}});
+window.pzInsertImg=function(src,w){{w=Math.min(w,MAXW,fitWidth());return window.pzInsertHtml('<img src="'+src+'" width="'+w+'" style="width:'+w+'px;max-width:100%;height:auto"><br>');}};
 bar.addEventListener('mousedown',e=>{{if(e.target.closest('button'))e.preventDefault();}});
 bar.addEventListener('click',e=>{{
  const b=e.target.closest('button');if(!b||b.id==='pz-ai'||b.id==='pz-undo')return;restore();
@@ -768,7 +902,7 @@ document.addEventListener('mousedown',e=>{{if(!e.target.closest('#pz-colors')&&!
 const aibtn=document.getElementById('pz-ai'),undo=document.getElementById('pz-undo'),aimenu=document.getElementById('pz-aimenu'),toast=document.getElementById('pz-toast');
 let aiBusy=false,aiBefore=null,aiImgs=[],toastT=0;
 function isTail(n){{return n.nodeType===1&&(n.classList.contains('pz-sig')||n.classList.contains('pz-quote'));}}
-function ownNodes(){{const out=[];for(const n of Array.from(ed.childNodes)){{if(isTail(n))break;out.push(n);}}return out;}}
+function ownNodes(){{const out=[];for(const n of Array.from(ed.childNodes)){{if(isTail(n))break;if(!isStyle(n))out.push(n);}}return out;}}
 function ownHtml(){{const d=document.createElement('div');ownNodes().forEach(n=>d.appendChild(n.cloneNode(true)));return d;}}
 function clean(root){{root.querySelectorAll('script,style,iframe,object,embed,link,meta').forEach(x=>x.remove());root.querySelectorAll('*').forEach(el=>{{for(const a of Array.from(el.attributes)){{if(/^on/i.test(a.name)||(/^(href|src)$/i.test(a.name)&&/^\s*javascript:/i.test(a.value)))el.removeAttribute(a.name);}}}});}}
 function setOwn(h){{ownNodes().forEach(n=>n.remove());const t=document.createElement('template');t.innerHTML=h;clean(t.content);const anchor=Array.from(ed.childNodes).find(isTail)||null;ed.insertBefore(t.content,anchor);
@@ -778,7 +912,9 @@ function busy(on){{aiBusy=on;ed.contentEditable=on?'false':'true';aibtn.classLis
 aibtn.addEventListener('click',()=>{{if(aiBusy)return;if(aimenu.style.display==='flex'){{aimenu.style.display='none';return;}}const r=aibtn.getBoundingClientRect();aimenu.style.left=Math.min(r.left,innerWidth-280)+'px';aimenu.style.top=(r.bottom+4)+'px';aimenu.style.display='flex';}});
 aimenu.addEventListener('click',e=>{{const it=e.target.closest('.it');if(!it)return;aimenu.style.display='none';
  aimenu.querySelectorAll('.ck').forEach(c=>c.textContent='');it.querySelector('.ck').textContent='✓';
- const d=ownHtml();if(!d.innerText.trim()){{say('{t_ai_empty}');return;}}
+ const d=ownHtml();if(d.querySelector('.pz-sig,.pz-quote,.pz-quote-head,.pz-unverified')){{say('{t_ai_protected}');return;}}
+ d.querySelectorAll('style').forEach(n=>n.remove());
+ if(!d.innerText.trim()){{say('{t_ai_empty}');return;}}
  aiBefore=d.innerHTML;aiImgs=[];d.querySelectorAll('img').forEach((im,i)=>{{im.classList.remove('pz-sel');aiImgs.push(im.outerHTML);im.replaceWith('[['+'obrazek-'+(i+1)+']]');}});
  toast.style.display='none';select(null);busy(true);Q.push({{t:'ai',style:it.dataset.s,html:d.innerHTML}});}});
 const img=n=>aiImgs[Number(n)-1]||'';
@@ -789,7 +925,14 @@ window.pzAiFail=function(m){{busy(false);aiBefore=null;say('{t_ai_fail}'+m);}};
 undo.addEventListener('click',()=>{{if(aiBefore!==null){{setOwn(aiBefore);aiBefore=null;sync();}}undo.style.display='none';}});
 ed.addEventListener('input',()=>{{if(!aiBusy){{undo.style.display='none';aiBefore=null;}}}});
 function looksMd(s){{return /(^|\n)\s{{0,3}}(#{{1,6}}\s|[-*+]\s|\d+\.\s|>\s|```)|\*\*[^*\n]+\*\*|__[^_\n]+__|\[[^\]\n]+\]\([^)\n]+\)|\|\s*:?-{{3,}}/.test(s);}}
-function readImg(f){{const r=new FileReader();r.onload=()=>{{post({{t:'img',data:r.result}});}};r.readAsDataURL(f);}}
+function readImg(f){{
+ if(!f)return;
+ const r=new FileReader();
+ r.onload=()=>post({{t:'img',data:r.result}});
+ r.onerror=r.onabort=()=>post({{t:'img-error'}});
+ r.onloadend=()=>{{reading--;}};
+ try{{r.readAsDataURL(f);reading++;}}catch(e){{post({{t:'img-error'}});}}
+}}
 let linkN=0;
 function shortUrl(u){{try{{const x=new URL(u);let p=x.pathname.replace(/\/$/,'');try{{p=decodeURI(p);}}catch(e){{}}const s=x.host.replace(/^www\./,'')+p;return s.length>50?s.slice(0,49)+'…':s;}}catch(e){{return u;}}}}
 // the page's title in place of the short address (unless the person changed the link's words)
@@ -1005,7 +1148,13 @@ window.addEventListener('load',()=>{{sync();if(saved)return;const r=document.cre
 </script></body></html>"##,
         content = if signature.is_some() { "" } else { content },
         signature_mode = signature.is_some(),
-        images = if signature.is_some() && (crate::unseen() || std::env::var_os("POCZTA_OFFLINE").is_some()) { "; img-src file: data:" } else { "" },
+        images = if std::env::var_os("POCZTA_OFFLINE").is_some() {
+            "; default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'none'"
+        } else if signature.is_some() && crate::unseen() {
+            "; img-src file: data:"
+        } else {
+            ""
+        },
         signature_css = match signature {
             Some(false) => "#pz-bar,#pz-img,#pz-handle,#pz-a{display:none!important} #pz-ed[contenteditable=false]{padding:8px;min-height:0;opacity:1;cursor:auto;pointer-events:none}",
             Some(true) => "#pz-ai,#pz-undo,#pz-bar .hint,#pz-a [data-a=cc]{display:none!important} #pz-ed{padding:10px;min-height:calc(100vh - 40px)}",
@@ -1035,6 +1184,7 @@ window.addEventListener('load',()=>{{sync();if(saved)return;const r=document.cre
         t_ai_busy = t!("compose.page.ai_busy"),
         t_ai_style = t!("compose.page.ai_style"),
         t_ai_empty = t!("compose.page.ai_empty"),
+        t_ai_protected = t!("compose.page.ai_protected"),
         t_ai_fail = t!("compose.page.ai_fail"),
         t_undo_tip = t!("compose.page.undo_tip"),
         t_undo = t!("compose.page.undo"),

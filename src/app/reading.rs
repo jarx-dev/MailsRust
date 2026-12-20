@@ -39,6 +39,20 @@ pub(super) struct PreviewWin {
     pub(super) last: Option<Rect>,
 }
 
+fn invitation_actions_enabled(offline: bool, demo: bool, available: bool) -> bool {
+    demo || (!offline && available)
+}
+
+#[test]
+fn invitation_actions_never_contact_google_offline() {
+    let mut asked = HashSet::new();
+    let mut request = |offline| invitation_actions_enabled(offline, false, true) && asked.insert("meeting");
+    assert!(!request(true));
+    assert!(request(false));
+    assert!(!request(false));
+    assert!(invitation_actions_enabled(true, true, false));
+}
+
 /// The same meeting on the same day (an invitation's copy and Google's own are told so).
 pub(super) fn same_meeting(a: &crate::model::Event, b: &crate::model::Event) -> bool {
     a.date == b.date && a.start == b.start && a.all_day == b.all_day && a.title == b.title
@@ -83,8 +97,32 @@ impl MailApp {
         crate::diag::log(format!("memory: pictures of earlier emails let go ({} MB)", total / 1_048_576));
     }
 
+    pub(super) fn can_move_mail(&self, id: u64, folder: Folder) -> bool {
+        !self.sending.contains(&id) && !self.editing_draft(id) && !self.delivery_locked(id) && folder != Folder::Outbox
+            && self.msg(id).is_some_and(|m| {
+                !(folder == Folder::Drafts && m.partial)
+                    // The IMAP archive operation only removes the Inbox copy.
+                    && (folder != Folder::Archive || (m.folder == Folder::Inbox
+                        && self.account_ref(m.account).imap_host.trim().eq_ignore_ascii_case("imap.gmail.com")))
+            })
+    }
+
+    pub(super) fn can_send_again(&self, id: u64) -> bool {
+        self.msg(id).is_some_and(|m| !matches!(m.folder, Folder::Drafts | Folder::Outbox))
+            && !self.store.reply_headers.contains_key(&id)
+    }
+
+    pub(super) fn compose_body_ready(&mut self, id: u64) -> bool {
+        self.ensure_body(id);
+        if self.msg(id).is_some_and(|m| !m.partial && !m.on_disk) { return true; }
+        self.fetch_full_if_partial(id, true);
+        self.set_status(t!("core.outbox.unreadable"));
+        false
+    }
+
     /// Makes sure a message's text is in memory (texts stay on disk until they are needed).
     pub(super) fn ensure_body(&mut self, id: u64) {
+        self.unreadable_bodies.remove(&id);
         if !self.msg(id).is_some_and(|m| m.on_disk) {
             return;
         }
@@ -95,9 +133,12 @@ impl MailApp {
             (None, Some(r)) => r.text(id),
             (None, None) => None,
         };
-        if let Some(m) = self.msg_mut(id) {
-            m.body = text.unwrap_or_default();
+        if let (Some(m), Some(text)) = (self.msg_mut(id), text) {
+            m.body = text;
             m.on_disk = false;
+        } else {
+            self.unreadable_bodies.insert(id);
+            self.set_status(t!("core.outbox.unreadable"));
         }
     }
 
@@ -126,13 +167,20 @@ impl MailApp {
 
     /// A message shown in the reading pane for a moment counts as read (as if it had been
     /// clicked): after 1 second.
-    pub(super) fn read_after_a_while(&mut self, ctx: &egui::Context) {
+    pub(super) fn read_after_a_while(&mut self, ctx: &egui::Context, covered: bool) {
+        if crate::prof::reader_on() { return; }
         const AFTER: f64 = 1.0;
         let now = self.clock();
-        let shown = self.selected.filter(|_| self.module == Module::Mail && self.shot.is_none() && !self.in_background(ctx));
+        let shown = self.selected.filter(|&id| {
+            !covered && self.module == Module::Mail && self.shot.is_none() && self.preview.is_none()
+                && !self.in_background(ctx) && !self.unreadable_bodies.contains(&id)
+                && self.msg(id).is_some_and(|m| !m.partial && !m.on_disk)
+                && (self.read_painted == Some(id) || self.mail_view.bench_content_ready(id))
+        });
         let Some(id) = shown else {
-            // not on screen: counting starts again when it is
-            self.read_timer = None;
+            // Pausing presentation resets a countdown, but an explicit unread mark
+            // remains in effect until the selection changes.
+            self.read_timer = retained_read_timer(self.read_timer, self.selected);
             return;
         };
         match self.read_timer {
@@ -145,6 +193,11 @@ impl MailApp {
         }
         if !self.msg(id).is_some_and(|m| !m.read) {
             self.read_timer = Some((id, since, true));
+            return;
+        }
+
+        // A menu action may already have queued a manual unread mark this frame.
+        if self.actions.iter().any(|a| matches!(a, Action::SetRead(unread, false) if *unread == id)) {
             return;
         }
         if now - since >= AFTER {
@@ -267,7 +320,7 @@ impl MailApp {
                 html::Block::Para { runs, center } => {
                     // small pictures inside the text (icons), looked up before drawing
                     let icons: Vec<Option<(String, ImgState)>> = runs.iter().map(|r| r.img.as_ref().map(|(src, _)| self.image_bytes(m, src))).collect();
-                    let draw = |ui: &mut Ui| {
+                    let mut draw = |ui: &mut Ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
                             for (ri, r) in runs.iter().enumerate() {
@@ -289,7 +342,7 @@ impl MailApp {
                                         ui.add_space(4.0);
                                         if let Some(url) = &r.link {
                                             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                                self.open_link(url);
                                             }
                                         }
                                     }
@@ -359,7 +412,7 @@ impl MailApp {
                         ui.painter().galley(Pos2::new(rect.center().x, rect.top()), galley, TEXT());
                         if let Some(url) = links.first() {
                             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url.as_str()).clicked() {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(url.as_str()));
+                                self.open_link(url.as_str());
                             }
                         }
                     } else {
@@ -494,14 +547,17 @@ impl MailApp {
         };
         if let (Some(resp), Some(url)) = (resp, link) {
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url).clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                self.open_link(url);
             }
         }
     }
 
     pub(super) fn reading_pane(&mut self, ui: &mut Ui) {
-        if let Some(id) = self.selected {
+        if let Some(id) = self.selected.filter(|id| !self.unreadable_bodies.contains(id)) {
             self.ensure_body(id);
+        }
+        if self.selected.is_some_and(|id| self.unreadable_bodies.contains(&id)) {
+            ui.colored_label(FLAG, t!("core.outbox.unreadable"));
         }
         let p_clone = crate::prof::span("  reading: copy message");
         let m_opt = self.selected.and_then(|id| self.msg(id)).cloned().map(|mut m| {
@@ -712,7 +768,12 @@ impl MailApp {
             let buttons = ui.scope_builder(egui::UiBuilder::new().max_rect(icon_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let icon = |ui: &mut Ui, k: usize, glyph: &str, tip: &str| -> egui::Response {
-                        let (rr, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                        let (_, rr) = ui.allocate_space(Vec2::splat(28.0));
+                        let resp = ui.interact(
+                            rr,
+                            ui.scope_id().with(("mail-action", m.id, m.folder, k, glyph, k == 5 && marked, k == 7 && m.flagged)),
+                            Sense::click(),
+                        );
                         if resp.hovered() {
                             ui.painter().rect_filled(rr, CornerRadius::same(5), HOVER());
                         }
@@ -741,7 +802,7 @@ impl MailApp {
                     }
                     egui::Popup::menu(&more).show(|ui| self.message_menu(ui, mid, read, flagged));
                     // what to do with the message (delete also on the top bar), next to "more"
-                    if icon(ui, 8, ic::DELETE, &t!("mail.reading.delete_tip")).clicked() {
+                    if !self.sending.contains(&mid) && !self.editing_draft(mid) && icon(ui, 8, ic::DELETE, &t!("mail.reading.delete_tip")).clicked() {
                         self.actions.push(Action::Delete(mid));
                     }
                     if m.folder == Folder::Trash {
@@ -749,7 +810,7 @@ impl MailApp {
                         if icon(ui, 9, ic::UNDO, &t!("mail.reading.restore")).clicked() {
                             self.actions.push(Action::Move(mid, Folder::Inbox));
                         }
-                    } else if icon(ui, 9, ic::ARCHIVE, &t!("mail.reading.archive")).clicked() {
+                    } else if self.can_move_mail(mid, Folder::Archive) && icon(ui, 9, ic::ARCHIVE, &t!("mail.reading.archive")).clicked() {
                         self.actions.push(Action::Move(mid, Folder::Archive));
                     }
                     if icon(ui, 7, ic::FLAG, &if flagged { t!("mail.reading.remove_flag") } else { t!("mail.reading.flag") }).clicked() {
@@ -991,16 +1052,21 @@ impl MailApp {
                 return;
             }
             // (the browser window, kept as a fallback: POCZTA_BROWSER_VIEW)
-            if !m.html_path.is_empty() && (self.shot.is_none() || std::env::var("POCZTA_WEBTEST").is_ok()) && !self.mail_view.failed && std::env::var("POCZTA_BLITZ").is_err() {
+            if !m.html_path.is_empty() && (self.shot.is_none() || std::env::var("POCZTA_WEBTEST").is_ok()) && !self.mail_view.content_failed(m.id) && std::env::var("POCZTA_BLITZ").is_err() {
                 let mut rect = ui.available_rect_before_wrap();
                 // always the pane's width, from its left edge
                 rect.min.x = pane_x.min;
                 rect.max.x = pane_x.max;
                 // the newer messages of the conversation below it (never under the email view)
                 let below = self.later_height(m.id);
-                rect.max.y = (rect.max.y - below).max(rect.min.y + 120.0);
+                rect.max.y -= below.min((rect.height() - 96.0).max(0.0));
+                let visible = rect.shrink(2.0).intersect(ui.clip_rect());
+                if !visible.is_positive() {
+                    self.later_cards(ui, m.id);
+                    return;
+                }
                 ui.allocate_rect(rect, Sense::hover());
-                self.web_target = Some((m.id, rect.shrink(2.0)));
+                self.web_target = Some((m.id, visible));
                 // a menu is open: the email is shown as a picture (the menu lies over it)
                 if self.menu_open {
                     if let Some((sid, tex)) = &self.mail_shot {
@@ -1014,7 +1080,7 @@ impl MailApp {
             }
             let blocks = self.html_blocks(&m);
             egui::ScrollArea::vertical().id_salt(("body", m.id)).auto_shrink([false, false]).show(ui, |ui| {
-                Frame::new()
+                let body = Frame::new()
                     .inner_margin(Margin { left: 4, right: 4, top: 14, bottom: 18 })
                     .show(ui, |ui| {
                         // lines of about 75 characters, easy to read on a wide pane
@@ -1025,7 +1091,11 @@ impl MailApp {
                                 ui.add(egui::Label::new(RichText::new(&m.body).size(14.5).color(TEXT())).selectable(true).wrap());
                             }
                         }
+                        ui.min_rect()
                     });
+                if ui.is_rect_visible(body.inner) && (m.html_path.is_empty() || !m.body.trim().is_empty() || blocks.as_ref().is_some_and(|b| !b.is_empty())) {
+                    self.read_painted = Some(m.id);
+                }
                 // the newer messages of the conversation, folded, after the text
                 self.later_cards(ui, m.id);
                 ui.add_space(10.0);
@@ -1163,6 +1233,10 @@ impl MailApp {
     /// mail does: through the Outbox (sent later when offline), then kept in Sent. False (and
     /// said in the status bar) when it could not be made.
     fn answer_by_mail(&mut self, m: &Message, inv: &crate::gcal::Invitation, file: &str, answer: &'static str) -> bool {
+        if !self.queue_writable() {
+            self.set_status(t!("core.outbox.failed"));
+            return false;
+        }
         let acc = self.account_for(m.account);
         let ics = std::fs::read_to_string(file).unwrap_or_default();
         let Some(reply) = crate::gcal::reply(&ics, &acc.email, answer, chrono::Utc::now()) else {
@@ -1209,8 +1283,9 @@ impl MailApp {
             ai: false,
             ai_editable: false,
             auth: String::new(),
+            wire_id: None,
+            mail_id: None,
         };
-        let out = Outgoing { id, to: sent.to.clone(), cc: String::new(), subject: sent.subject.clone(), body: sent.body.clone(), html: None, inline: vec![], files: vec![reply_file] };
         self.store.messages.push(sent);
         // remembered, so the answer still shows after a restart (the last 200)
         let key = inv.key();
@@ -1220,14 +1295,7 @@ impl MailApp {
         self.prefs.invite_answers.drain(..over);
         self.save_now = true;
         self.touched = true;
-        if self.can_connect() {
-            self.busy += 1;
-            self.sending.insert(id);
-            net::send(acc, out, self.tx.clone(), self.ctx.clone());
-            self.set_status(t!("compose.status.sending"));
-        } else {
-            self.set_status(t!("compose.status.saved_outbox"));
-        }
+        self.queue_delivery(id, crate::model::Delivery::Waiting(chrono::Utc::now().timestamp_millis()));
         true
     }
 
@@ -1377,6 +1445,7 @@ impl MailApp {
     /// text, what else is in the calendar then, and the answer, written to the meeting in Google
     /// Calendar (Google tells the organiser); the answer already given is read from there.
     pub(super) fn invitation_bar(&mut self, ui: &mut Ui, m: &Message) {
+        if self.preview.is_some() { return; }
         let Some(file) = m.attachment_files.iter().find(|f| f.ends_with(".ics")) else { return };
         let Some(inv) = self.invitation_to_calendar(file) else { return };
         let key = inv.key();
@@ -1387,7 +1456,8 @@ impl MailApp {
         // without Google Calendar: an email to the organiser (not to oneself)
         let by_mail = !google && !inv.organizer.is_empty() && !inv.organizer.eq_ignore_ascii_case(self.account_ref(m.account).email.trim());
         // (an older word about a meeting than the calendar has is only shown)
-        let can_answer = inv.asks && !inv.cancelled && !inv.stale && (google || by_mail || test);
+        let can_answer = inv.asks && !inv.cancelled && !inv.stale
+            && invitation_actions_enabled(std::env::var_os("POCZTA_OFFLINE").is_some(), test, google || by_mail);
         if can_answer && google && !test && self.invite_asked.insert(key.clone()) {
             self.ask_google_invite(&inv.uid, &key, None);
         }
@@ -1461,6 +1531,7 @@ impl MailApp {
 
     /// A link of an email: web addresses in the web browser, e-mail addresses in a new message.
     pub(super) fn open_link(&mut self, href: &str) {
+        if std::env::var_os("POCZTA_OFFLINE").is_some() { return; }
         let h = href.trim();
         if let Some(addr) = h.strip_prefix("mailto:") {
             let to = addr.split('?').next().unwrap_or("").to_string();
@@ -1488,7 +1559,10 @@ impl MailApp {
                         e.show(crate::htmlview::Wanted { key, html, width, scale: ppp });
                     }
                 }
-                None => crate::diag::log("email view: its formatted text can't be read"),
+                None => {
+                    crate::prof::reader_content_error(m.id, &self.ctx);
+                    crate::diag::log("email view: its formatted text can't be read");
+                }
             }
             self.email_asked = (key, m.id);
         }
@@ -1513,6 +1587,9 @@ impl MailApp {
                     let origin = *top_left.get_or_insert(r.min);
                     match tex {
                         Some(tex) => {
+                            if ui.is_rect_visible(r) {
+                                self.read_painted = Some(m.id);
+                            }
                             ui.painter().image(tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                         }
                         // (this part is a moment away)
@@ -2041,30 +2118,18 @@ pub(super) fn short_names(people: &[(String, String)], n: usize) -> String {
     out
 }
 
-/// The people in an address list ("Name <a@b>, \"Surname, Name\" <c@d>"), as (name, address);
-/// commas inside quotes or brackets don't split.
-pub(super) fn people_in(list: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let (mut quoted, mut angle, mut start) = (false, false, 0);
-    let mut push = |piece: &str| {
-        if !piece.trim().is_empty() {
-            out.push(split_address(piece));
-        }
-    };
-    for (i, ch) in list.char_indices() {
-        match ch {
-            '"' => quoted = !quoted,
-            '<' if !quoted => angle = true,
-            '>' if !quoted => angle = false,
-            ',' | ';' if !quoted && !angle => {
-                push(&list[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    push(&list[start..]);
-    out
+pub(super) use crate::model::people_in;
+
+pub(super) fn retained_read_timer(timer: Option<(u64, f64, bool)>, selected: Option<u64>) -> Option<(u64, f64, bool)> {
+    timer.filter(|&(id, _, done)| done && Some(id) == selected)
+}
+
+#[test]
+fn hiding_a_message_preserves_a_read_override_until_selection_changes() {
+    let override_ = Some((1, 0.0, true));
+    assert_eq!(retained_read_timer(override_, Some(1)), override_);
+    assert_eq!(retained_read_timer(override_, Some(2)), None);
+    assert_eq!(retained_read_timer(Some((1, 0.0, false)), Some(1)), None);
 }
 
 /// Under the sender: "Do:" and "DW:" with the first three people of each; the rest come out

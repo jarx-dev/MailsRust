@@ -89,7 +89,7 @@ impl Book {
             .iter()
             .filter_map(|p| {
                 let e = p.emails.first()?;
-                Some(if p.name.trim().is_empty() { e.clone() } else { format!("{} <{}>", p.name.trim(), e) })
+                Some(crate::net::mailbox_text(&p.name, e))
             })
             .collect()
     }

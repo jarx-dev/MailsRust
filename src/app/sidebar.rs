@@ -116,9 +116,10 @@ impl MailApp {
     /// message it knows (its number, an account that connects; a message just moved has none
     /// until the next sync), and archiving only on Gmail (elsewhere it deletes from the server).
     pub(super) fn drop_moves(&self, m: &Message, f: Folder) -> bool {
+        if !self.can_move_mail(m.id, f) { return false; }
         let a = self.account_ref(m.account);
         // (test pictures: the demo messages are on no server)
-        moves_on_server(m.folder, f) && (self.shot.is_some() || (m.uid.is_some() && a.can_connect() && (f != Folder::Archive || a.imap_host.trim().eq_ignore_ascii_case("imap.gmail.com"))))
+        moves_on_server(m.folder, f) && (self.shot.is_some() || (m.uid.is_some() && a.can_connect()))
     }
 
     /// Whether a tag (a Gmail label: a tag, the favourites, an own folder) given to `m` reaches
@@ -193,13 +194,17 @@ impl MailApp {
         for t in self.all_tags() {
             let mut on = current.contains(&t);
             let (bg, fg) = tag_colors(&display_label(&t));
-            let resp = ui.checkbox(&mut on, RichText::new(pretty_label(&t)).color(fg).background_color(bg));
+            let checkbox = ui.scope_id().with(("message-label", id, &t, on));
+            let resp = ui.scope_builder(egui::UiBuilder::new().scope_id(checkbox), |ui| {
+                ui.checkbox(&mut on, RichText::new(pretty_label(&t)).color(fg).background_color(bg))
+            }).inner;
             if resp.changed() {
                 self.actions.push(if on { Action::AddTag(id, t.clone()) } else { Action::RemoveTag(id, t.clone()) });
             }
         }
         ui.separator();
-        ui.horizontal(|ui| {
+        let add_tag = ui.scope_id().with(("new-message-label", id));
+        ui.scope_builder(egui::UiBuilder::new().scope_id(add_tag), |ui| ui.horizontal(|ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut self.new_tag).hint_text(t!("ui.sidebar.new_tag")).desired_width(140.0));
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if (ui.button(t!("ui.sidebar.add")).clicked() || enter) && !self.new_tag.trim().is_empty() {
@@ -207,7 +212,7 @@ impl MailApp {
                 self.new_tag.clear();
                 ui.close();
             }
-        });
+        }));
     }
 
     pub(super) fn top_bar(&mut self, ui: &mut Ui) {
@@ -352,14 +357,23 @@ impl MailApp {
                     // the open message, as with the Delete key (the next one of the list is shown);
                     // kept apart from Refresh, so a slip doesn't delete
                     tool_sep(ui);
-                    if tool_button(ui, ic::DELETE, &l(t!("ui.sidebar.toolbar.delete").into_owned()), self.selected.is_some_and(|id| self.msg(id).is_some())) {
+                    let delete_target = self.selected.and_then(|id| self.msg(id).map(|m| (id, m.folder)));
+                    let delete_enabled = delete_target.is_some_and(|(id, _)| !self.sending.contains(&id) && !self.editing_draft(id));
+                    let delete = ui.scope_id().with(("delete", delete_target, delete_enabled));
+                    if ui.scope_builder(egui::UiBuilder::new().scope_id(delete), |ui| {
+                        tool_button(ui, ic::DELETE, &l(t!("ui.sidebar.toolbar.delete").into_owned()), delete_enabled)
+                    }).inner {
                         if let Some(id) = self.selected {
                             self.actions.push(Action::Delete(id));
                         }
                     }
                     // a message of the bin: back into the inbox
                     if let Some(id) = self.selected.filter(|id| self.msg(*id).is_some_and(|m| m.folder == Folder::Trash)) {
-                        if tool_button(ui, ic::UNDO, &l(t!("ui.sidebar.toolbar.restore_mail").into_owned()), true) {
+                        let enabled = self.can_move_mail(id, Folder::Inbox);
+                        let restore = ui.scope_id().with(("restore", id, enabled));
+                        if ui.scope_builder(egui::UiBuilder::new().scope_id(restore), |ui| {
+                            tool_button(ui, ic::UNDO, &l(t!("ui.sidebar.toolbar.restore_mail").into_owned()), enabled)
+                        }).inner {
                             self.actions.push(Action::Move(id, Folder::Inbox));
                         }
                     }

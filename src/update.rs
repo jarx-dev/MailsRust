@@ -382,6 +382,8 @@ pub fn startup_complete(loaded: bool) {
     if AFTER_UPDATE.load(Ordering::Relaxed) {
         if let Err(e) = std::fs::write(ready_marker(&exe), BUILD) {
             crate::diag::log(format!("update: ready marker: {e}"));
+            // The guard will roll back. Never let the user start editing in this process.
+            std::process::exit(1);
         }
         let _ = std::fs::remove_file(skip_file(&exe));
     }

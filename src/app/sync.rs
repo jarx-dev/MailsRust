@@ -20,10 +20,15 @@ impl MailApp {
         // with no pointer over it either: the new build starts minimized
         let behind = !focused && !self.hidden && self.clock() - self.last_input > 120.0;
         let quiet = self.hidden || minimized || behind || self.clock() - self.last_input > 600.0;
-        let working = !self.composers.is_empty() || self.busy > 0 || self.ops_running || self.receiving || !self.pending_ops.is_empty() || self.quitting || self.signing_in || self.book_rx.is_some() || self.chat_holds_text() || self.rules_busy || self.files_pending > 0;
+        let working = !self.awaiting_commit.is_empty() || !self.sending.is_empty() || !self.pending_saves.is_empty()
+            || !self.pending_cancellations.is_empty() || self.queue_save_error || !self.composers.is_empty()
+            || self.busy > 0 || self.ops_running || self.receiving || !self.pending_ops.is_empty() || self.quitting
+            || self.signing_in || self.book_rx.is_some() || self.chat_holds_text() || self.rules_busy || self.files_pending > 0;
         // forms hold their text only in memory; reading windows get input the main window doesn't see
         let open = self.editor.is_some() || self.sig_edit.is_some() || self.book_edit.is_some() || self.extra_edit.is_some() || self.rule_edit.is_some() || !self.readers.is_empty() || !self.previews.is_empty();
-        if !quiet || working || open {
+        if !quiet || working || open || self.account_open || self.account_edit.is_some()
+            || !self.undo_deadlines.is_empty()
+            || super::outbox::delivery_imminent(&self.store.deliveries, chrono::Utc::now().timestamp_millis()) {
             ctx.request_repaint_after(std::time::Duration::from_secs(30));
             return;
         }
@@ -46,8 +51,8 @@ impl MailApp {
     /// Takes over the mailbox once it has been read from disk (see `new`).
     pub(super) fn poll_loading(&mut self, frame: &eframe::Frame) {
         let Some(rx) = &self.loading else { return };
-        let (db, from_db, entries) = match rx.try_recv() {
-            Ok(Loaded::All(db, from_db, entries)) => (db, from_db, entries),
+        let (db, from_db, entries, mut incomplete) = match rx.try_recv() {
+            Ok(Loaded::All(db, from_db, entries, incomplete)) => (db, from_db, entries, incomplete),
             Ok(Loaded::Newest(store, reader)) => {
                 // the newest messages to look at while the rest is read (nothing is saved, sent
                 // or done with them: the window is just to look at, see `ui`)
@@ -83,11 +88,16 @@ impl MailApp {
         let loaded = from_db.is_some();
         // nothing in the database yet: the older single-file storage, moved over once
         let old = if from_db.is_none() { frame.storage().and_then(|s| eframe::get_value::<Store>(s, "store")) } else { None };
-        let migrating = old.is_some() && db.is_some();
+        let mut migrating = old.is_some() && db.is_some() && !incomplete;
+        self.read_only |= incomplete;
         let mut store = match (from_db, old) {
             (Some(s), _) => s,
             (None, Some(mut s)) => {
-                prepare_store(&mut s);
+                incomplete |= !prepare_store(&mut s);
+                if incomplete {
+                    self.read_only = true;
+                    migrating = false;
+                }
                 s
             }
             (None, None) => Store::sample(),
@@ -107,14 +117,19 @@ impl MailApp {
         // the saved encrypted password belongs to the password just read from it
         self.protected_pw = Some(store.account.password.clone());
         self.store = store;
+        self.queue_save_error = db.as_ref().is_some_and(|db| db.session_failed);
         self.db = db;
         self.touched = true;
+        if self.shot.is_none() && (!self.read_only || incomplete) {
+            // Fail the update before the user can edit in a session the guard would terminate.
+            crate::update::startup_complete(loaded && !incomplete);
+        }
         if !self.read_only && self.shot.is_none() {
-            // the mailbox works: a freshly installed build tells its guard, then updates are looked for
-            crate::update::startup_complete(loaded);
             self.update_rx = crate::update::start();
         }
-        if self.read_only {
+        if incomplete {
+            self.set_status(t!("core.sync.incomplete"));
+        } else if self.read_only {
             self.set_status(t!("core.sync.already_open"));
         }
         if migrating {
@@ -231,20 +246,29 @@ specjalista ds. Informatyki".into();
     /// Drafts written by an AI agent: they go to Drafts, ready to check and send.
     pub(super) fn poll_ai_drafts(&mut self) {
         while let Ok(d) = self.hub.drafts.try_recv() {
+            if d.replace.is_some_and(|id| self.pending_saves.contains(&id)) {
+                if let Some(tx) = d.done {
+                    let _ = tx.send(Err("A change to this draft is still being saved. Check Drafts before retrying.".into()));
+                }
+                continue;
+            }
             let said = self.save_ai_draft(&d);
             if let Err(e) = &said {
                 crate::diag::log(format!("agents: draft not saved: {e}"));
             }
             if let Some(tx) = d.done {
-                let _ = tx.send(said);
+                match said {
+                    Ok(message) => self.draft_receipts.push((tx, message)),
+                    Err(error) => { let _ = tx.send(Err(error)); }
+                }
             }
         }
     }
 
     fn save_ai_draft(&mut self, d: &crate::share::Draft) -> Result<String, String> {
         // (this window only reads the mailbox another window has open: a draft would be lost)
-        if self.read_only {
-            return Err("Poczta is open in another window; this one can't save drafts.".into());
+        if self.read_only || self.queue_save_error || self.db.is_none() || self.loading.is_some() || self.shot.is_some() {
+            return Err("The mailbox is unavailable for saving drafts.".into());
         }
         // a draft rewritten in place: only one an agent wrote and the person has not changed, still
         // a draft, not being sent or edited (the writing window would save its own copy over it)
@@ -262,7 +286,7 @@ specjalista ds. Informatyki".into();
         }
         let (account, to, cc, subject, body, orig) = match d.reply_to {
             Some(oid) => {
-                self.ensure_body(oid);
+                if !self.compose_body_ready(oid) { return Err("The original message is unavailable.".into()); }
                 let orig = self.msg(oid).filter(|m| m.id < reading::FILE_IDS).cloned().ok_or_else(|| format!("There is no message {oid}."))?;
                 // the reply goes from the account the message came to, to the people Poczta picks
                 let (to, cc, subject) = self.reply_heads(&orig, d.reply_all);
@@ -285,9 +309,18 @@ specjalista ds. Informatyki".into();
         // formatted like a draft left in the writing field: the agent's Markdown as HTML, the
         // signature and the quoted message as it looked, with its pictures
         let text = crate::rich::agent_to_html(&d.body);
-        let html_path = crate::model::cache_put(self.start_content(account, &text, orig.as_ref()).as_bytes(), "html");
+        let html_path = crate::model::cache_put_checked(self.start_content(account, &text, orig.as_ref()).as_bytes(), "html")
+            .map_err(|e| format!("Could not store formatted draft: {e}"))?;
         let acc = self.account_for(account);
         let id = d.replace.unwrap_or_else(|| self.store.new_id());
+        self.store.native_sources.remove(&id);
+        let headers = orig.as_ref().and_then(|o| self.store.reply_headers.get(&o.id).cloned()
+            .or_else(|| (!o.from_addr.eq_ignore_ascii_case(&acc.email)).then(|| (o.to.clone(), o.cc.clone()))));
+        if let Some(headers) = headers {
+            self.store.reply_headers.insert(id, headers);
+        } else {
+            self.store.reply_headers.remove(&id);
+        }
         let said = format!(
             "Draft {id} {} in Drafts ({}): to {to}{}, subject \"{subject}\". Nothing was sent; the person checks and sends it in Poczta (show_in_poczta opens it).",
             if d.replace.is_some() { "rewritten" } else { "saved" },
@@ -299,6 +332,9 @@ specjalista ds. Informatyki".into();
             let from_addr = acc.email.clone();
             if let Some(m) = self.msg_mut(id) {
                 m.account = account;
+                m.uid = None;
+                m.wire_id = None;
+                m.mail_id = None;
                 m.from_name = from_name;
                 m.from_addr = from_addr;
                 m.to = to;
@@ -312,15 +348,8 @@ specjalista ds. Informatyki".into();
             }
             // (the reading pane keeps a shown message by its number, also while hidden: the new
             // text is loaded again; a translation of the old one is dropped, also one on its way)
-            self.mail_view.forget(id);
-            if self.html_cache.as_ref().map(|c| c.0) == Some(id) {
-                self.html_cache = None;
-            }
-            self.translations.remove(&id);
-            self.show_translated.remove(&id);
-            self.translating.remove(&id);
-            self.save_now = true;
-            self.set_status(t!("core.sync.ai_draft"));
+            self.invalidate_draft(id);
+            self.track_save(id);
             self.touched = true;
             return Ok(said);
         }
@@ -351,11 +380,41 @@ specjalista ds. Informatyki".into();
             ai: true,
             ai_editable: true,
             auth: String::new(),
+            wire_id: None,
+            mail_id: None,
         });
-        self.save_now = true;
-        self.set_status(t!("core.sync.ai_draft"));
+        self.track_save(id);
         self.touched = true;
         Ok(said)
+    }
+
+    pub(super) fn invalidate_draft(&mut self, id: u64) {
+        self.prefs.ai_shares.retain(|share| share.1 != id);
+        self.hub.revoke_message(id);
+        self.mail_view.forget(id);
+        // A pending capture still owns the old slot and cannot repopulate the new one.
+        self.mail_view.shot = Default::default();
+        if self.mail_shot.as_ref().is_some_and(|(sid, _)| *sid == id) { self.mail_shot = None; }
+        if self.email_asked.1 == id { self.email_asked = (0, 0); }
+        self.unreadable_bodies.remove(&id);
+        self.previews.retain(|p| p.msg != id);
+        if self.html_cache.as_ref().map(|c| c.0) == Some(id) { self.html_cache = None; }
+        if self.email_pic.as_ref().is_some_and(|p| p.id == id) { self.email_pic = None; }
+        self.translations.remove(&id);
+        self.show_translated.remove(&id);
+        self.translating.remove(&id);
+        if self.readers.iter().any(|r| r.msg.id == id) {
+            if let Some(m) = self.msg(id).cloned() {
+                for r in self.readers.iter_mut().filter(|r| r.msg.id == id) {
+                    r.msg = m.clone();
+                    r.web = None;
+                    r.last = None;
+                    r.tries = 0;
+                }
+            } else {
+                self.readers.retain(|r| r.msg.id != id);
+            }
+        }
     }
 
     /// What AI agents ask for (MCP), answered between frames from what the app holds; the
@@ -405,8 +464,9 @@ specjalista ds. Informatyki".into();
                     self.show_window(&ctx);
                     if !draft {
                         self.actions.push(Action::OpenWindow(id));
-                    } else if !self.composers.iter().any(|c| c.draft_id == Some(id)) {
-                        self.actions.push(Action::EditDraft(id));
+                    } else if !self.edit_draft(id) {
+                        let _ = tx.send(Err(format!("Could not open draft {id} in Poczta.")));
+                        continue;
                     }
                     crate::diag::log(format!("agents: message {id} shown"));
                     let _ = tx.send(Ok(if draft { "The draft is open in Poczta's writing window." } else { "The message is open in a window of its own in Poczta." }.to_string()));
@@ -604,6 +664,20 @@ specjalista ds. Informatyki".into();
         a as usize <= self.store.extra.len() && net::account_id(self.account_ref(a)) == id
     }
 
+    pub(super) fn detach_changed_mailbox(&mut self, acct: u32, previous: &str) {
+        if self.same_account(acct, previous) { return; }
+        self.invites.clear();
+        self.pending_ops.retain(|(a, _)| *a != acct);
+        for folder in [Folder::Inbox, Folder::Sent, Folder::Trash, Folder::Junk] {
+            *self.sync_slot(acct, folder) = None;
+        }
+        for m in self.store.messages.iter_mut().filter(|m| m.account == acct) {
+            m.uid = None;
+        }
+        self.db_dirty = true;
+        self.save_now = true;
+    }
+
     /// How far a folder of an account is synced.
     pub(super) fn sync_slot(&mut self, a: u32, f: Folder) -> &mut Option<net::SyncState> {
         if a == 0 {
@@ -677,6 +751,7 @@ specjalista ds. Informatyki".into();
 
     /// Remembers a change to make on the server too, for messages that came from the server's inbox.
     pub(super) fn queue_op(&mut self, id: u64, make: impl FnOnce(u32) -> net::Op) {
+        if self.read_only { return; }
         let Some(m) = self.msg(id) else { return };
         let a = m.account;
         if !matches!(m.folder, Folder::Inbox | Folder::Sent | Folder::Trash | Folder::Junk) || !self.account_ref(a).can_connect() {
@@ -686,7 +761,8 @@ specjalista ds. Informatyki".into();
         if let Some(uid) = m.uid {
             let op = make(uid);
             // the change is made in the folder the message is in on the server
-            self.pending_ops.push((a, if folder == Folder::Inbox { op } else { net::Op::In(folder, Box::new(op)) }));
+            let validity = self.sync_slot(a, folder).map_or(0, |s| s.uidvalidity);
+            self.pending_ops.push((a, (folder, validity, op)));
         }
     }
 
@@ -697,7 +773,7 @@ specjalista ds. Informatyki".into();
         }
         // one account at a time (its own server and sign-in); the others go next
         let a = self.pending_ops[0].0;
-        let (mine, rest): (Vec<(u32, net::Op)>, Vec<(u32, net::Op)>) = std::mem::take(&mut self.pending_ops).into_iter().partition(|(x, _)| *x == a);
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_ops).into_iter().partition(|(x, _)| *x == a);
         self.pending_ops = rest;
         self.ops_running = true;
         self.busy += 1;
@@ -709,6 +785,7 @@ specjalista ds. Informatyki".into();
     }
 
     pub(super) fn send_receive(&mut self) {
+        if std::env::var_os("POCZTA_OFFLINE").is_some() { return; }
         if crate::google::ready(&self.store.account) && (!self.quiet_sync || self.clock() - self.sig_google_at >= 600.0) {
             self.sig_seen = None;
         }
@@ -728,47 +805,6 @@ specjalista ds. Informatyki".into();
                 t!("core.sync.enter_password_to_connect")
             });
             return;
-        }
-        // waiting messages: their texts are read from disk before sending (not one already on its
-        // way: sent again, it would reach the people twice)
-        let waiting: Vec<u64> = self.store.messages.iter().filter(|m| m.folder == Folder::Outbox && !self.sending.contains(&m.id)).map(|m| m.id).collect();
-        // (a text that can't be read from disk now — e.g. after a failed write — waits in the
-        // outbox for the next try instead of going out empty)
-        let mut unreadable = std::collections::HashSet::new();
-        for id in &waiting {
-            if !self.msg(*id).is_some_and(|m| m.on_disk) {
-                continue;
-            }
-            match self.db.as_mut().and_then(|d| d.text(*id)) {
-                Some(text) => {
-                    if let Some(m) = self.msg_mut(*id) {
-                        (m.body, m.on_disk) = (text, false);
-                    }
-                }
-                None => {
-                    unreadable.insert(*id);
-                }
-            }
-        }
-        let outbox: Vec<Message> = waiting.iter().filter(|id| !unreadable.contains(*id)).filter_map(|id| self.msg(*id).cloned()).collect();
-        for m in outbox {
-            self.busy += 1;
-            self.sending.insert(m.id);
-            net::send(
-                self.account_for(m.account),
-                Outgoing {
-                    id: m.id,
-                    to: m.to,
-                    cc: m.cc,
-                    subject: m.subject,
-                    body: m.body,
-                    html: if m.html_path.is_empty() { None } else { std::fs::read_to_string(&m.html_path).ok() },
-                    inline: m.inline,
-                    files: m.attachment_files,
-                },
-                self.tx.clone(),
-                self.ctx.clone(),
-            );
         }
         let now = self.clock();
         if self.receiving {
@@ -1001,6 +1037,9 @@ specjalista ds. Informatyki".into();
                         crate::diag::log("sync step of an account removed or changed meanwhile: dropped");
                         continue;
                     }
+                    if !sync.full && self.sync_slot(acct, f).is_some_and(|s| s.uidvalidity != sync.state.uidvalidity) {
+                        continue;
+                    }
                     if !self.store.has_real_mail {
                         self.store.messages.retain(|m| !m.sample);
                         self.store.has_real_mail = true;
@@ -1068,7 +1107,7 @@ specjalista ds. Informatyki".into();
                             }
                         }
                     }
-                    let mut by_key = copies_by_fingerprint(&self.store.messages, acct, f, changes_waiting);
+                    let mut by_key = copies_by_fingerprint(&self.store.messages, acct, f);
                     let mut added = 0;
                     // new unread mail in the inbox (not the first download, not older mail coming in)
                     let tell = f == Folder::Inbox && !backfill && !by_uid.is_empty();
@@ -1077,19 +1116,14 @@ specjalista ds. Informatyki".into();
                     for mut m in sync.new {
                         m.folder = f;
                         m.account = acct;
-                        let key = fingerprint(&m.subject, &m.from_addr, &m.date);
-                        let mut found = m.uid.and_then(|u| by_uid.get(&u).copied()).or_else(|| by_key.get_mut(&key).and_then(|v| take_copy(&self.store.messages, v, &m)));
-                        if found.is_none() && f == Folder::Sent {
-                            // sent from this app: the copy here has no server number yet and a
-                            // time a moment different from the server's; same subject, a few minutes apart
-                            found = self.store.messages.iter().position(|x| {
-                                x.folder == Folder::Sent
-                                    && x.account == acct
-                                    && x.uid.is_none()
-                                    && x.subject.trim() == m.subject.trim()
-                                    && (x.date - m.date).num_minutes().abs() <= 15
-                            });
-                        }
+                        let key = copy_key(&m);
+                        let found = m.uid.and_then(|u| by_uid.get(&u).copied()).or_else(|| {
+                            if f == Folder::Sent {
+                                by_key.get(&key).and_then(|v| take_sent_copy(&self.store.messages, v, &m))
+                            } else {
+                                by_key.get_mut(&key).and_then(|v| take_copy(&self.store.messages, v, &m))
+                            }
+                        });
                         let by_number = m.uid.is_some_and(|u| by_uid.contains_key(&u));
                         if let Some(i) = found {
                             let old = &mut self.store.messages[i];
@@ -1109,18 +1143,22 @@ specjalista ds. Informatyki".into();
                                 old.auth = m.auth.clone();
                             }
                             if old.partial && !m.partial {
+                                old.mail_id = m.mail_id;
+                                old.wire_id = m.wire_id;
                                 // the full version of a message that only had its header
                                 old.body = m.body;
-                        old.on_disk = false;
                                 old.on_disk = false;
                                 old.html_path = m.html_path;
                                 old.inline = m.inline;
                                 old.attachments = m.attachments;
                                 old.attachment_files = m.attachment_files;
                                 old.partial = false;
+                                let oid = old.id;
+                                self.unreadable_bodies.remove(&oid);
                                 continue;
                             }
-                            if old.attachment_files.len() < m.attachment_files.len() {
+                            let attachments_added = old.attachment_files.len() < m.attachment_files.len();
+                            if attachments_added {
                                 old.attachments = m.attachments.clone();
                                 old.attachment_files = m.attachment_files.clone();
                             }
@@ -1211,6 +1249,9 @@ specjalista ds. Informatyki".into();
                         old.attachments = m.attachments;
                         old.attachment_files = m.attachment_files;
                         old.partial = false;
+                        old.mail_id = m.mail_id;
+                        old.wire_id = m.wire_id;
+                        self.unreadable_bodies.remove(&oid);
                         // (a conversation's card filled in leaves the open message's view as it is)
                         if self.selected == Some(oid) {
                             self.mail_view.reload();
@@ -1263,13 +1304,32 @@ specjalista ds. Informatyki".into();
                     // (asked again at the next start)
                     Err(e) => crate::diag::log(format!("copied people (DW) not read: {e}")),
                 },
-                NetResult::Sent { id } => {
+                NetResult::Sent { id, mail_id } => {
                     self.sending.remove(&id);
+                    self.store.deliveries.remove(&id);
+                    self.store.senders.remove(&id);
+                    self.store.reply_headers.remove(&id);
+                    self.store.native_sources.remove(&id);
+                    self.track_save(id);
                     if let Some(m) = self.msg_mut(id) {
                         m.folder = Folder::Sent;
+                        m.mail_id = mail_id;
+                        m.wire_id = None;
                         m.date = Local::now().naive_local();
                     }
                     self.set_status(t!("core.sync.sent"));
+                }
+                NetResult::SendFailed { id, error, state } => {
+                    use crate::model::Delivery;
+                    self.sending.remove(&id);
+                    if !self.msg(id).is_some_and(|m| m.folder == Folder::Outbox) { continue; }
+                    self.store.deliveries.insert(id, state);
+                    self.track_save(id);
+                    self.set_status(match state {
+                        Delivery::Review => t!("core.outbox.review"),
+                        Delivery::Waiting(_) => t!("core.outbox.retry_later"),
+                        Delivery::Failed => t!("core.outbox.error", error = error),
+                    });
                 }
                 NetResult::Synced => {
                     self.ops_running = false;
@@ -1302,6 +1362,11 @@ specjalista ds. Informatyki".into();
                     self.set_status(s);
                 }
                 NetResult::SignedIn(r) => {
+                    if let Some(edit) = self.account_edit.take().filter(|a| !a.demo_name) {
+                        self.store.account.display_name = edit.display_name;
+                        self.store.account.demo_name = false;
+                    }
+                    let old_mailbox = net::account_id(&self.store.account);
                     self.sig_rx = None;
                     self.sig_seen = None;
                     self.sig_notice = None;
@@ -1334,6 +1399,7 @@ specjalista ds. Informatyki".into();
                         a.display_name = r.name;
                     }
                     let who = a.email.clone();
+                    self.detach_changed_mailbox(0, &old_mailbox);
                     self.sign_in_error = None;
                     self.set_status(t!("core.sync.signed_in", who = who));
                     // Fetch mail straight away.
@@ -1522,58 +1588,159 @@ pub(super) fn fingerprint(subject: &str, from: &str, date: &NaiveDateTime) -> u6
     h.finish()
 }
 
-/// The copies here a message of the server's folder `f` may be, by fingerprint: sent mail among
-/// sent mail, the bin and spam among themselves, the inbox among the inbox, the bin and spam
-/// (also what is on its way to the bin), and the archive only while a move is on its way to the
-/// server (`moving`): later the archive, like drafts and the outbox, keeps its copies without a
-/// number for good and would hide new mail. Only copies without a server number (just moved,
-/// or the folder was renumbered): one with its number is found by it alone, so another message
-/// with the same subject, sender and date never takes it over. Taken with `take_copy`.
-pub(super) fn copies_by_fingerprint(messages: &[Message], acct: u32, f: Folder, moving: bool) -> HashMap<u64, Vec<usize>> {
+/// Only reconcile copies in the same mailbox and folder. A local move is
+/// not proof that the server removed the source copy.
+fn copy_key(m: &Message) -> u64 {
+    m.mail_id.or(m.wire_id).map_or_else(|| fingerprint(&m.subject, &m.from_addr, &m.date), |id| id.get())
+}
+
+pub(super) fn copies_by_fingerprint(messages: &[Message], acct: u32, f: Folder) -> HashMap<u64, Vec<usize>> {
     let mut by_key: HashMap<u64, Vec<usize>> = HashMap::new();
     for (i, x) in messages.iter().enumerate() {
-        let same = x.account == acct
-            && match f {
-                Folder::Sent => x.folder == Folder::Sent,
-                Folder::Trash | Folder::Junk => x.folder == f,
-                _ => matches!(x.folder, Folder::Inbox | Folder::Trash | Folder::Junk) || (moving && x.folder == Folder::Archive),
-            };
-        if same && x.uid.is_none() {
-            by_key.entry(fingerprint(&x.subject, &x.from_addr, &x.date)).or_default().push(i);
+        if x.account == acct && x.folder == f && x.uid.is_none() {
+            by_key.entry(copy_key(x)).or_default().push(i);
         }
     }
     by_key
 }
 
-/// Which of the copies with `m`'s fingerprint it is, taken off the list so no other message gets
-/// it too (nor one that got a number meanwhile): the only one left, or of several the one that
-/// starts with the same text and, if that still leaves several, has the same attachments (then
-/// they are one message delivered twice); none when that doesn't tell them apart (a second copy
-/// beats giving one message another one's number).
+fn same_recipients(a: &Message, b: &Message) -> bool {
+    let addresses = |list: &str| {
+        let mut keys: Vec<_> = net::recipient_mailboxes(list).ok()?.into_iter()
+            .map(|recipient| (recipient.email.user().to_owned(), recipient.email.domain().to_ascii_lowercase())).collect();
+        keys.sort_unstable();
+        Some(keys)
+    };
+    addresses(&a.to).is_some_and(|keys| addresses(&b.to).as_ref() == Some(&keys))
+        && addresses(&a.cc).is_some_and(|keys| addresses(&b.cc).as_ref() == Some(&keys))
+}
+
+/// A local SMTP copy and the provider's copy share a generated Message-ID.
+/// Two full server copies must agree on all MIME bytes, even after renumbering.
+fn same_identity(x: &Message, m: &Message) -> bool {
+    if x.wire_id.is_some() {
+        return !x.partial && !m.partial && x.wire_id == m.wire_id;
+    }
+    x.folder == m.folder && x.mail_id.is_some() && x.mail_id == m.mail_id
+}
+
+fn take_sent_copy(messages: &[Message], copies: &[usize], mail: &Message) -> Option<usize> {
+    mail.uid?;
+    let mut candidates = copies.iter().copied().filter(|&i| {
+        let x = &messages[i];
+        x.folder == Folder::Sent && x.account == mail.account && x.uid.is_none()
+            && same_identity(x, mail) && x.from_addr.eq_ignore_ascii_case(&mail.from_addr)
+            && x.subject.trim() == mail.subject.trim() && same_recipients(x, mail)
+    });
+    let index = candidates.next()?;
+    candidates.next().is_none().then_some(index)
+}
+
+/// Even the last remaining candidate must agree with the available content.
 pub(super) fn take_copy(messages: &[Message], copies: &mut Vec<usize>, m: &Message) -> Option<usize> {
     copies.retain(|&i| messages[i].uid.is_none());
-    let k = match copies.len() {
-        0 => return None,
-        1 => 0,
-        _ => {
-            let start = |x: &Message| x.preview().chars().take(100).collect::<String>();
-            let text = start(m);
-            if text.trim().is_empty() {
-                return None;
-            }
-            let same: Vec<usize> = (0..copies.len()).filter(|&k| start(&messages[copies[k]]) == text).collect();
-            match same[..] {
-                [k] => k,
-                _ => same.into_iter().find(|&k| messages[copies[k]].attachments == m.attachments)?,
-            }
+    let mut matching = copies.iter().enumerate().filter(|&(_, &i)| {
+        let x = &messages[i];
+        if !x.from_addr.eq_ignore_ascii_case(&m.from_addr) || x.subject.trim() != m.subject.trim() { return false; }
+        if x.partial || m.partial || (x.wire_id.is_none() && x.mail_id.is_some()) {
+            return same_identity(x, m) && same_recipients(x, m);
         }
-    };
+        if x.attachments != m.attachments || x.html_path != m.html_path
+            || x.inline != m.inline || x.attachment_files != m.attachment_files || !same_recipients(x, m) {
+            return false;
+        }
+        // Never infer identity from a truncated preview. A move preserves the MIME bytes.
+        if x.wire_id.is_some() || x.partial || x.on_disk || m.on_disk {
+            return x.wire_id.is_some() && x.wire_id == m.wire_id;
+        }
+        !x.body.is_empty() && x.body.lines().eq(m.body.lines())
+    });
+    let (k, _) = matching.next()?;
+    if matching.next().is_some() { return None; }
     Some(copies.swap_remove(k))
+}
+
+#[test]
+fn sent_uid_matches_recipients_and_complete_unique_content() {
+    let raw = b"From: a@example.org\r\nTo: b@example.org\r\nMessage-ID: <1234@poczta.invalid>\r\nSubject: report\r\n\r\n";
+    let mut header = net::parse(raw, false, false).unwrap();
+    header.partial = true;
+    header.uid = Some(42);
+    header.folder = Folder::Trash;
+    let mut bytes = raw.to_vec();
+    bytes.resize(525_000, b'x');
+    let mut full = net::parse(&bytes, false, false).unwrap();
+    full.folder = Folder::Trash;
+    assert_ne!(header.wire_id, full.wire_id);
+    assert!(full.mail_id.is_some());
+    assert_eq!(take_copy(std::slice::from_ref(&full), &mut vec![0], &header), None);
+    assert!(!same_identity(&full, &header));
+    assert!(!same_identity(&header, &header));
+    let other_raw = [b"Date: Sat, 19 Dec 2026 10:00:00 +0000\r\n".as_slice(), raw].concat();
+    let mut different = net::parse(&other_raw, false, false).unwrap();
+    different.partial = true;
+    different.folder = Folder::Inbox;
+    different.uid = Some(5);
+    let index = copies_by_fingerprint(std::slice::from_ref(&full), 0, Folder::Inbox);
+    assert!(!index.contains_key(&copy_key(&different)));
+    assert!(!index.contains_key(&copy_key(&full)));
+    full.folder = Folder::Sent;
+    full.wire_id = None;
+    full.attachment_files.push("outgoing-files/report.pdf".into());
+    let mut fetched = net::parse(&bytes, false, false).unwrap();
+    fetched.folder = Folder::Trash;
+    fetched.uid = Some(12);
+    fetched.date += Duration::minutes(1);
+    fetched.attachment_files.push("cache/report.pdf".into());
+    assert_eq!(copy_key(&full), copy_key(&fetched));
+    assert_eq!(take_copy(std::slice::from_ref(&full), &mut vec![0], &fetched), None);
+    full.folder = Folder::Trash;
+    assert_eq!(take_copy(std::slice::from_ref(&full), &mut vec![0], &fetched), Some(0));
+    fetched.folder = Folder::Inbox;
+    assert_eq!(take_copy(std::slice::from_ref(&full), &mut vec![0], &fetched), None);
+    full.folder = Folder::Sent;
+    header.folder = Folder::Sent;
+    assert_eq!(take_sent_copy(&[full], &[0], &header), Some(0));
+    let sent = |to: &str, cc: &str| Message {
+        folder: Folder::Sent, from_addr: "me@example.org".into(), subject: "Invoice".into(),
+        body: "Same text".into(), to: to.into(), cc: cc.into(), wire_id: std::num::NonZeroU64::new(1),
+        mail_id: std::num::NonZeroU64::new(3), ..Message::blank()
+    };
+    let a = sent("a@example.org", "copy@example.org");
+    let b = sent("b@example.org", "copy@example.org");
+    let mut fetched_b = b.clone();
+    fetched_b.uid = Some(2);
+    fetched_b.date += Duration::seconds(3);
+    assert_eq!(take_sent_copy(&[a.clone(), b.clone()], &[0, 1], &fetched_b), Some(1));
+    assert_eq!(take_sent_copy(&[a.clone(), b.clone(), b.clone()], &[0, 1, 2], &fetched_b), None);
+    let b_on_disk = Message { on_disk: true, ..b.clone() };
+    for order in [[0, 1], [1, 0]] {
+        assert_eq!(take_sent_copy(&[b_on_disk.clone(), b.clone()], &order, &fetched_b), None);
+    }
+    assert_eq!(take_sent_copy(std::slice::from_ref(&b_on_disk), &[0], &fetched_b), Some(0));
+    let other = Message { wire_id: std::num::NonZeroU64::new(2), ..b.clone() };
+    assert_eq!(take_sent_copy(std::slice::from_ref(&other), &[0], &fetched_b), None);
+    for order in [[0, 1], [1, 0]] {
+        assert_eq!(take_sent_copy(&[other.clone(), b_on_disk.clone()], &order, &fetched_b), Some(1));
+    }
+    let header = Message { partial: true, body: String::new(), uid: Some(5), ..other };
+    assert_eq!(take_copy(&[b_on_disk], &mut vec![0], &header), None);
+    assert_eq!(take_copy(&[a], &mut vec![0], &fetched_b), None);
+    assert_eq!(take_copy(&[b.clone(), b.clone()], &mut vec![0, 1], &fetched_b), None);
+
+    fetched_b.body = "Different text".into();
+    fetched_b.wire_id = std::num::NonZeroU64::new(5);
+    assert_eq!(take_sent_copy(std::slice::from_ref(&b), &[0], &fetched_b), None);
+    fetched_b.body.clone_from(&b.body);
+    fetched_b.wire_id = b.wire_id;
+    fetched_b.cc = "other@example.org".into();
+    assert_eq!(take_sent_copy(&[b], &[0], &fetched_b), None);
 }
 
 /// After reading the mailbox: the saved password back in memory, and message texts that older
 /// versions kept in separate files.
-pub(super) fn prepare_store(store: &mut Store) {
+pub(super) fn prepare_store(store: &mut Store) -> bool {
+    let mut complete = true;
     if store.account.password.is_empty() {
         if let Some(p) = crate::secret::unprotect(&store.account.password_saved) {
             store.account.password = p;
@@ -1587,17 +1754,44 @@ pub(super) fn prepare_store(store: &mut Store) {
         }
     }
     for m in store.messages.iter_mut() {
-        if m.body.is_empty() && !m.body_path.is_empty() {
-            m.body = std::fs::read_to_string(&m.body_path).unwrap_or_default();
+        if m.folder == Folder::Outbox {
+            store.deliveries.entry(m.id).or_insert(crate::model::Delivery::Review);
+        }
+        if !m.on_disk && m.body.is_empty() && !m.body_path.is_empty() {
+            match std::fs::read_to_string(&m.body_path) {
+                Ok(text) => m.body = text,
+                Err(_) => {
+                    m.on_disk = true;
+                    complete = false;
+                }
+            }
         }
     }
+    complete
+}
+
+#[test]
+fn legacy_draft_migration_requires_readable_text() {
+    let path = std::env::temp_dir().join(format!("legacy-{:016x}.txt", getrandom::u64().unwrap()));
+    let mut store = Store::empty();
+    let mut draft = Message::blank();
+    draft.folder = Folder::Drafts;
+    draft.body_path = path.to_string_lossy().into_owned();
+    store.messages.push(draft);
+    let mut unavailable = store.clone();
+    assert!(!prepare_store(&mut unavailable));
+    assert!(unavailable.messages[0].on_disk);
+    std::fs::write(&path, "").unwrap();
+    assert!(prepare_store(&mut store));
+    assert!(!store.messages[0].on_disk);
+    std::fs::remove_file(path).unwrap();
 }
 
 /// The mailbox being read from disk: first its newest messages, then the database and all
 /// that was in it.
 pub enum Loaded {
     Newest(Store, crate::db::TextReader),
-    All(Option<crate::db::Db>, Option<Store>, Option<Vec<crate::search::Entry>>),
+    All(Option<crate::db::Db>, Option<Store>, Option<Vec<crate::search::Entry>>, bool),
 }
 pub type Loading = Receiver<Loaded>;
 
@@ -1625,6 +1819,26 @@ pub fn start_loading() -> Loading {
             let _ = ltx.send(Loaded::Newest(s, reader));
         }
         let mut store = db.as_mut().and_then(|d| d.load());
+        let incomplete = db.as_ref().is_some_and(|db| match &store {
+            Some(mail) => !db.all_rows_loaded(mail.messages.len()),
+            None => !matches!(db.is_empty(), Ok(true)),
+        });
+        if incomplete {
+            crate::diag::log("incomplete mailbox: writes disabled");
+        } else if let (Some(database), Some(mail)) = (&mut db, &mut store) {
+            if let Err(e) = database.begin_session(mail) {
+                crate::diag::log(format!("queue: cannot begin session: {e}"));
+                database.session_failed = true;
+                for state in mail.deliveries.values_mut() {
+                    if matches!(state, crate::model::Delivery::Waiting(_)) { *state = crate::model::Delivery::Review; }
+                }
+            }
+        }
+        if let (Some(db), Some(store)) = (&db, &store) {
+            if db.all_rows_loaded(store.messages.len()) {
+                super::outbox::clean_snapshots(&crate::db::path().with_file_name("outgoing-files"), &store.messages);
+            }
+        }
         if let Some(s) = store.as_mut() {
             prepare_store(s);
         }
@@ -1635,7 +1849,7 @@ pub fn start_loading() -> Loading {
         let entries = store.as_ref().map(|s| crate::finder::entries(&s.messages));
         crate::diag::took("startup: texts for search copied", t, "");
         crate::diag::mem("after reading the mailbox");
-        let _ = ltx.send(Loaded::All(db, store, entries));
+        let _ = ltx.send(Loaded::All(db, store, entries, incomplete));
     });
     lrx
 }

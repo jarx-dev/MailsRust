@@ -53,13 +53,28 @@ pub fn capture_png(view: &wry::WebView, done: impl FnOnce(Vec<u8>) + 'static) ->
 /// A picture of the email view (PNG), taken shortly before a menu opens over it.
 pub type Shot = std::sync::Arc<std::sync::Mutex<Option<(u64, Vec<u8>)>>>;
 
+type PageKeys = (std::sync::mpsc::Sender<(u64, String)>, std::sync::mpsc::Receiver<(u64, String)>);
+const DOCUMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+// Test probes can run while the current document is still parsing. Navigation
+// tokens still exclude previous documents, and input is still visibility gated.
+fn mail_view_message_visible(message: &str, visible: bool, test_fixture: impl FnOnce() -> bool) -> bool {
+    visible || message.starts_with("elsewhere:")
+        || (matches!(message, "email-script" | "email-attribute") && test_fixture())
+}
+
+fn page_message(text: &str) -> Option<(u64, &str)> {
+    let (page, message) = text.split_once(':')?;
+    Some((page.parse().ok()?, message))
+}
+
 pub struct MailView {
     /// the latest picture of the email shown (message id, PNG), and a picture on its way
     pub shot: Shot,
     shot_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     shot_at: Option<std::time::Instant>,
     /// keys pressed inside the email (Delete) come here, and wake the app
-    keys: (std::sync::mpsc::Sender<String>, std::sync::mpsc::Receiver<String>),
+    keys: PageKeys,
     pub wake: Option<egui::Context>,
     view: Option<wry::WebView>,
     _context: Option<wry::WebContext>,
@@ -67,26 +82,21 @@ pub struct MailView {
     visible: bool,
     pub failed: bool,
     last_rect: Option<egui::Rect>,
-    /// pages asked for, and pages finished loading: until the newest one is in, the view stays
-    /// hidden (so the email clicked before never shows in place of the one clicked now)
-    navs: u64,
-    loaded: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    /// when the newest page was asked for (for the log: how long the email took to show)
-    asked: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
-    late_noted: bool,
+    /// The app's script confirms its own document after the DOM is ready. Navigation events
+    /// alone can come from an older document or from a failed load.
+    page: u64,
+    ready_page: std::sync::Arc<std::sync::atomic::AtomicU64>,
     nav_at: Option<std::time::Instant>,
+    reported_page: Option<u64>,
     /// since when the app is in the background (Edge keeps as little in memory as it can)
     background_since: Option<std::time::Instant>,
-    /// the view was made anew (at the start): it stays outside the
-    /// window until its first email is in, as its first frames are black
-    fresh: bool,
     /// an email wanted with no view yet: since when (the view is made a moment later)
     wanted_at: Option<std::time::Instant>,
 }
 
 impl Default for MailView {
     fn default() -> Self {
-        Self { shot: Default::default(), shot_busy: Default::default(), shot_at: None, keys: std::sync::mpsc::channel(), wake: None, view: None, _context: None, shown: None, visible: false, failed: false, last_rect: None, navs: 0, loaded: Default::default(), nav_at: None, asked: Default::default(), late_noted: false, background_since: None, fresh: false, wanted_at: None }
+        Self { shot: Default::default(), shot_busy: Default::default(), shot_at: None, keys: std::sync::mpsc::channel(), wake: None, view: None, _context: None, shown: None, visible: false, failed: false, last_rect: None, page: 0, ready_page: Default::default(), nav_at: None, reported_page: None, background_since: None, wanted_at: None }
     }
 }
 
@@ -126,7 +136,7 @@ fn bounds(r: egui::Rect) -> wry::Rect {
 /// which run what they are given.
 fn open_outside(url: &str, clicked: bool) {
     // (a test run never opens a browser on the screen of whoever uses the machine)
-    if crate::unseen() || !web(url, clicked) {
+    if crate::unseen() || std::env::var_os("POCZTA_OFFLINE").is_some() || !web(url, clicked) {
         return;
     }
     let _ = std::process::Command::new("rundll32")
@@ -193,7 +203,7 @@ fn file_url(path: &std::path::Path) -> String {
 /// outside, and a plain default font for text the email doesn't style itself.
 /// A formatted email shown in its own window (`hwnd`), filling `rect` of it.
 pub fn standalone(hwnd: isize, m: &Message, rect: egui::Rect) -> Result<(wry::WebView, wry::WebContext), String> {
-    let html = prepare(m).ok_or("brak wersji sformatowanej")?;
+    let html = prepare(m, 0).ok_or("brak wersji sformatowanej")?;
     // (one file a message: every page differs by its script's number, so a name made from the
     // content would leave a new file at each opening; a test copy writes into its own folder)
     let folder = std::env::var("POCZTA_DATA_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| crate::model::cache_dir());
@@ -346,7 +356,7 @@ fn no_waiting_for_internet(html: &str) -> String {
     out
 }
 
-fn prepare(m: &Message) -> Option<String> {
+fn prepare(m: &Message, page: u64) -> Option<String> {
     let mut html = std::fs::read_to_string(&m.html_path).ok()?;
     html = no_waiting_for_internet(&html);
     for (cid, path) in &m.inline {
@@ -366,7 +376,8 @@ fn prepare(m: &Message) -> Option<String> {
         ::-webkit-scrollbar-thumb{background:#cfd3d8;border-radius:5px;border:2px solid #fff}::-webkit-scrollbar-thumb:hover{background:#aeb4bb}\
         ::-webkit-scrollbar-button{display:none;height:0;width:0}body{margin:12px 16px;font-family:'Segoe UI',Arial,sans-serif;font-size:14px;color:#222;word-wrap:break-word}\
         img{max-width:100%;height:auto}.pz-warn{color:#b45309;font:600 12px 'Segoe UI',Arial,sans-serif;white-space:nowrap}</style>\
-        <script nonce=\"PZ-NONCE\">document.addEventListener('load',function(e){var t=e.target;\
+        <script nonce=\"PZ-NONCE\">function pzSend(s){try{chrome.webview.postMessage('PZ-PAGE:'+s)}catch(e){}}\
+        document.addEventListener('load',function(e){var t=e.target;\
         if(t&&t.tagName==='LINK'&&t.hasAttribute('data-pz-late'))t.media='all';},true);\
         document.addEventListener('DOMContentLoaded',function(){\
         var hs=[],site=function(h){var p=h.toLowerCase().replace(/^www\\./,'').split('.');\
@@ -377,11 +388,11 @@ fn prepare(m: &Message) -> Option<String> {
         if(/^[a-z-]+$/.test(a.hostname)||site(m[2])===site(a.hostname))return;\
         var w=document.createElement('span');w.className='pz-warn';w.textContent=' \\u26a0 '+a.hostname;\
         w.title='PZ-ELSEWHERE'.replace('%{host}',a.hostname);a.after(w);if(hs.indexOf(a.hostname)<0)hs.push(a.hostname);});\
-        if(hs.length)try{chrome.webview.postMessage('elsewhere:PZ-ID:'+hs.slice(0,5).join(' '))}catch(e){}});\
+        pzSend('ready');if(hs.length)pzSend('elsewhere:PZ-ID:'+hs.slice(0,5).join(' '));});\
         document.addEventListener('keydown',function(e){var t=e.target;\
         if(t&&(t.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)))return;\
-        if(e.key==='Delete'&&!e.ctrlKey&&!e.altKey&&!e.shiftKey){e.preventDefault();try{chrome.webview.postMessage('delete')}catch(e){}}},true);\
-        document.addEventListener('pointerdown',function(){try{chrome.webview.postMessage('clicked')}catch(e){}},true);</script>";
+        if(e.key==='Delete'&&!e.ctrlKey&&!e.altKey&&!e.shiftKey){e.preventDefault();pzSend('delete');}},true);\
+        document.addEventListener('pointerdown',function(){pzSend('clicked');},true);</script>";
     // dark theme: the email's colours turned around (light page → dark, dark text → light),
     // pictures turned back so they look as they should
     let bars = "::-webkit-scrollbar-track{background:#1e1f22}::-webkit-scrollbar-thumb{background:#4a4e55!important;border-color:#1e1f22!important}";
@@ -397,11 +408,12 @@ fn prepare(m: &Message) -> Option<String> {
         format!("{head}{dark_css}")
     }
     .replace("PZ-NONCE", &nonce)
+    .replace("PZ-PAGE", &page.to_string())
     .replace("PZ-ID", &m.id.to_string())
     .replace("PZ-ELSEWHERE", &t!("mail.reading.link_goes_elsewhere", host = "%{host}").replace('\\', "\\\\").replace('\'', "\\'"));
     // (ahead of the email's own <head>, which the browser then joins to it: a "<head>" written
     // inside a comment can no longer swallow the app's script)
-    only_own_script(&mut html, &nonce, &head);
+    only_own_script(&mut html, &nonce, &head, std::env::var_os("POCZTA_OFFLINE").is_some());
     Some(html)
 }
 
@@ -424,8 +436,14 @@ fn theme() -> wry::Theme {
 /// refused by the browser, and so are frames and plug-ins. Only the app's own script may run
 /// (it carries `nonce`, a number made anew for every page, which an email cannot know). `head`
 /// (the app's own styles and script) goes in right after the rule.
-fn only_own_script(html: &mut String, nonce: &str, head: &str) {
-    let rule = format!("<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'nonce-{nonce}'; object-src 'none'; frame-src 'none'\">");
+fn only_own_script(html: &mut String, nonce: &str, head: &str, offline: bool) {
+    // File URLs can also address Windows network shares.
+    let offline_rules = if offline {
+        "; default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'none'"
+    } else {
+        ""
+    };
+    let rule = format!("<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'nonce-{nonce}'; object-src 'none'; frame-src 'none'{offline_rules}\">");
     // The rule holds for what comes after it, so it is the very first thing of the page, before
     // anything of the email (however its comments end), and it says the page is UTF-8 before
     // the email can say otherwise. Only the email's own doctype goes ahead of it, copied there
@@ -505,7 +523,6 @@ impl MailView {
                 crate::diag::took("startup: browser view for formatted mail", started, "");
                 self.view = Some(v);
                 self._context = Some(context);
-                self.fresh = true;
             }
             Err(e) => {
                 crate::diag::log(format!("email view: browser not available ({e})"));
@@ -519,18 +536,9 @@ impl MailView {
         let (keys, wake) = (self.keys.0.clone(), self.wake.clone());
         let page = page_path();
         let page2 = page.clone();
-        let (loaded, wake2, asked) = (self.loaded.clone(), self.wake.clone(), self.asked.clone());
+        let offline = std::env::var_os("POCZTA_OFFLINE").is_some();
+        let ready_page = self.ready_page.clone();
         let built = wry::WebViewBuilder::new_with_web_context(&mut context)
-            .with_on_page_load_handler(move |e, _| {
-                let since = asked.lock().ok().and_then(|a| *a).map(|t| t.elapsed().as_millis()).unwrap_or(0);
-                crate::diag::log(format!("email view: page {} after {since} ms", if matches!(e, wry::PageLoadEvent::Finished) { "loaded" } else { "started" }));
-                if matches!(e, wry::PageLoadEvent::Finished) {
-                    loaded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if let Some(c) = &wake2 {
-                        c.request_repaint();
-                    }
-                }
-            })
             // made shown but outside the window (never hidden: see `away`)
             .with_bounds(bounds(away()))
             .with_visible(true)
@@ -543,6 +551,9 @@ impl MailView {
                 if is_page(&url, &page) || url == "about:blank" {
                     return true;
                 }
+                if offline {
+                    return false;
+                }
                 if web(&url, false) {
                     open_outside(&url, false);
                 } else {
@@ -550,8 +561,10 @@ impl MailView {
                 }
                 false
             })
-            .with_new_window_req_handler(|url, _| {
-                open_outside(&url, true);
+            .with_new_window_req_handler(move |url, _| {
+                if !offline {
+                    open_outside(&url, true);
+                }
                 wry::NewWindowResponse::Deny
             })
             .build_as_child(frame)
@@ -575,7 +588,13 @@ impl MailView {
                 }
                 let mut text = PWSTR::null();
                 args.TryGetWebMessageAsString(&mut text)?;
-                let _ = keys.send(webview2_com::take_pwstr(text));
+                let text = webview2_com::take_pwstr(text);
+                let Some((page, message)) = page_message(&text) else { return Ok(()) };
+                if message == "ready" {
+                    ready_page.fetch_max(page, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    let _ = keys.send((page, message.to_owned()));
+                }
                 if let Some(c) = &wake {
                     c.request_repaint();
                 }
@@ -589,12 +608,22 @@ impl MailView {
         Ok((built, context))
     }
 
+    fn discard_view(&mut self) {
+        self.failed = true;
+        self.view = None;
+        self.shown = None;
+        self.visible = false;
+        self.nav_at = None;
+        self.last_rect = None;
+        if let Some(ctx) = &self.wake { ctx.request_repaint(); }
+    }
+
     pub fn sync(&mut self, frame: &eframe::Frame, want: Option<(&Message, egui::Rect)>) {
         let Some((m, rect)) = want else {
             // not wanted on the screen: moved away, not hidden
             if self.visible {
                 if let Some(v) = &self.view {
-                    let _ = v.set_bounds(bounds(away()));
+                    if v.set_bounds(bounds(away())).is_err() { self.discard_view(); return; }
                 }
                 self.last_rect = None;
                 self.visible = false;
@@ -617,56 +646,60 @@ impl MailView {
         }
         let Some(view) = &self.view else { return };
         if self.shown != Some(m.id) {
+            // Move the previous document away before any attempt to load its replacement.
+            if self.visible {
+                if view.set_bounds(bounds(away())).is_err() { self.discard_view(); return; }
+                self.last_rect = Some(away());
+                self.visible = false;
+            }
+            self.page += 1;
+            self.nav_at = None;
+            self.shown = Some(m.id);
             let t = std::time::Instant::now();
-            match prepare(m) {
+            match prepare(m, self.page) {
                 Some(html) => {
                     let kb = html.len() / 1024;
                     // (a test copy writes into its own folder, never into the real app's page)
                     let path = page_path();
                     match std::fs::write(&path, html) {
                         Ok(()) => {
-                            if let Ok(mut a) = self.asked.lock() {
-                                *a = Some(std::time::Instant::now());
-                            }
-                            // the email before goes at once (never shown in place of this one)
-                            let _ = view.evaluate_script("try{document.documentElement.style.visibility='hidden'}catch(e){}");
                             let r = view.load_url(&file_url(&path));
+                            if r.is_ok() {
+                                self.nav_at = Some(std::time::Instant::now());
+                            }
                             crate::diag::log(format!("email view: page asked ({kb} KB, made in {} ms){}", t.elapsed().as_millis(), r.err().map(|e| format!(" — {e}")).unwrap_or_default()));
-                            self.navs += 1;
-                            self.nav_at = Some(std::time::Instant::now());
-                            self.late_noted = false;
                         }
                         Err(e) => crate::diag::log(format!("email view: the page could not be written: {e}")),
                     }
                 }
                 None => crate::diag::log(format!("email view: no page for the message ({})", if m.html_path.is_empty() { "no formatted text" } else { "its file can't be read" })),
             }
-            self.shown = Some(m.id);
-        }
-        // the new email not in yet: nothing rather than the one before (at most a moment)
-        // (for the log: an email that takes long to come in)
-        let behind = self.loaded.load(std::sync::atomic::Ordering::SeqCst) < self.navs;
-        // a view made anew waits outside the window for its first email (at most 2 s), so no
-        // black frame shows; the app's own background is seen there meanwhile
-        let wait = std::time::Duration::from_secs(2);
-        let waiting = self.fresh && behind && self.nav_at.is_some_and(|t| t.elapsed() < wait);
-        if waiting {
-            if let (Some(c), Some(t)) = (&self.wake, self.nav_at) {
-                c.request_repaint_after(wait.saturating_sub(t.elapsed()));
+            if self.nav_at.is_none() {
+                if let Some(ctx) = &self.wake { ctx.request_repaint(); }
             }
-        } else {
-            self.fresh = false;
         }
-        let target = if waiting { away() } else { rect };
+        let ready = self.document_ready();
+        if !ready {
+            if let (Some(c), Some(t)) = (&self.wake, self.nav_at) {
+                let remaining = DOCUMENT_TIMEOUT.saturating_sub(t.elapsed());
+                if !remaining.is_zero() { c.request_repaint_after(remaining); }
+            }
+        }
+        let target = if ready { rect } else { away() };
         if self.last_rect != Some(target) {
-            let _ = view.set_bounds(bounds(target));
+            if view.set_bounds(bounds(target)).is_err() {
+                self.discard_view();
+                return;
+            }
             self.last_rect = Some(target);
         }
-        if behind && !self.late_noted && self.nav_at.is_some_and(|t| t.elapsed().as_secs() >= 3) {
-            self.late_noted = true;
-            crate::diag::log("email view: the email is still loading after 3 s");
+        if ready && self.reported_page != Some(self.page) {
+            self.reported_page = Some(self.page);
+            if let Some(t) = self.nav_at {
+                crate::diag::log(format!("email view: page loaded after {} ms", t.elapsed().as_millis()));
+            }
         }
-        self.visible = true;
+        self.visible = ready;
     }
 
     /// Runs a piece of the page's script (tests).
@@ -726,9 +759,25 @@ impl MailView {
         self.shown.filter(|_| self.visible)
     }
 
+    pub fn bench_content_ready(&self, id: u64) -> bool {
+        self.shown() == Some(id) && self.document_ready()
+    }
+
+    fn document_ready(&self) -> bool {
+        self.nav_at.is_some() && self.ready_page.load(std::sync::atomic::Ordering::Relaxed) == self.page
+    }
+
+    pub fn content_failed(&self, id: u64) -> bool {
+        self.failed || (self.shown == Some(id) && !self.document_ready()
+            && self.nav_at.is_none_or(|t| t.elapsed() >= DOCUMENT_TIMEOUT))
+    }
+
     /// Keys pressed inside the email since last time.
     pub fn keys(&self) -> Vec<String> {
-        self.keys.1.try_iter().collect()
+        self.keys.1.try_iter().filter_map(|(page, key)| {
+            (self.shown.is_some() && page == self.page && mail_view_message_visible(&key, self.visible,
+                || std::env::var("POCZTA_START").as_deref() == Ok("htmlfirst"))).then_some(key)
+        }).collect()
     }
 
     /// Forget what is shown, e.g. after the message got its formatted version.
@@ -759,15 +808,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn late_page_completion_and_keys_do_not_apply_to_the_new_document() {
+        use std::sync::atomic::Ordering;
+        let mut view = MailView { shown: Some(2), page: 2, nav_at: Some(std::time::Instant::now()), ..Default::default() };
+        let (old, _) = page_message("1:ready").unwrap();
+        view.ready_page.fetch_max(old, Ordering::Relaxed);
+        assert!(!view.bench_content_ready(2));
+        view.ready_page.fetch_max(2, Ordering::Relaxed);
+        view.ready_page.fetch_max(old, Ordering::Relaxed);
+        view.visible = true;
+        assert!(view.bench_content_ready(2));
+        view.keys.0.send((old, "delete".into())).unwrap();
+        let (page, message) = page_message("2:marked-2").unwrap();
+        view.keys.0.send((page, message.into())).unwrap();
+        view.keys.0.send((2, "elsewhere:2:example.com".into())).unwrap();
+        assert_eq!(view.keys(), ["marked-2", "elsewhere:2:example.com"]);
+        view.nav_at = None;
+        assert!(view.content_failed(2));
+        assert!(!view.bench_content_ready(2));
+    }
+
+    #[test]
+    fn htmlfirst_observes_script_probes_before_showing_the_current_document() {
+        for marker in ["email-script", "email-attribute"] {
+            assert!(mail_view_message_visible(marker, false, || true));
+            assert!(!mail_view_message_visible(marker, false, || false));
+        }
+        assert!(!mail_view_message_visible("delete", false, || true));
+        assert!(mail_view_message_visible("delete", true, || false));
+    }
+
+    #[test]
+    fn offline_email_policy_allows_only_embedded_resources() {
+        let mut html = "<img src=\"https://example.invalid/track.gif\">".to_string();
+        only_own_script(&mut html, "test", "", true);
+        let (policy, _) = html.split_once("<img").unwrap();
+        assert!(policy.contains("default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'none'"));
+        assert!(!policy.contains("file:"));
+    }
+
+    #[test]
     fn email_scripts_are_refused_before_anything_of_the_email() {
         let rule_at = |page: &str| {
             let mut h = page.to_string();
-            only_own_script(&mut h, "n1", "<style></style>");
+            only_own_script(&mut h, "n1", "<style></style>", false);
             h.find("<meta charset").unwrap()
         };
         // the email's doctype copied ahead of the rule and the app's head, then the email as it was
         let mut h = "\u{feff}<!-- note -->\r\n<!DOCTYPE html><html><script>x()</script>".to_string();
-        only_own_script(&mut h, "n1", "<style></style>");
+        only_own_script(&mut h, "n1", "<style></style>", false);
         assert!(h.starts_with("<!DOCTYPE html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\""));
         assert!(h.contains("script-src 'nonce-n1'") && h.ends_with("\"><style></style><!-- note -->\r\n<!DOCTYPE html><html><script>x()</script>"));
         // anything else: the rule is the very first thing, before all of the email

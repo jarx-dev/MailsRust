@@ -320,7 +320,7 @@ impl MailApp {
         let me = self.store.account.email.trim().to_lowercase();
         let people = |x: &Message| -> Vec<String> {
             std::iter::once(x.from_addr.clone())
-                .chain(x.to.split(',').chain(x.cc.split(',')).map(|p| split_address(p).1))
+                .chain([&x.to, &x.cc].into_iter().flat_map(|list| crate::model::people_in(list)).map(|(_, a)| a))
                 .map(|a| a.trim().to_lowercase())
                 .filter(|a| a.contains('@') && *a != me)
                 .collect()
@@ -387,7 +387,7 @@ impl MailApp {
                 let tw = text_width(ui, &when, FontId::proportional(12.5));
                 p.text(Pos2::new(r.right(), r.top() + 8.0), Align2::RIGHT_TOP, &when, FontId::proportional(12.5), MUTED());
                 line_f(p, Pos2::new(r.left() + 52.0, r.top() + 6.0), &who, semibold(14.0), ACCENT(), r.width() - 70.0 - tw);
-                let to_name = if x.to.is_empty() { "—".to_string() } else { split_address(x.to.split(',').next().unwrap_or("")).0 };
+                let to_name = crate::model::people_in(&x.to).into_iter().next().map_or_else(|| "—".to_string(), |(name, _)| name);
                 line(p, Pos2::new(r.left() + 52.0, r.top() + 27.0), &t!("mail.list.to_name", name = to_name), 12.5, MUTED(), r.width() - 270.0);
                 if resp.double_clicked() {
                     self.actions.push(Action::OpenWindow(x.id));
@@ -428,6 +428,7 @@ impl MailApp {
                         });
                     }
                 }
+                let mut body_visible = false;
                 ui.horizontal(|ui| {
                     // the text uses the card's whole width (the same margin as on the right)
                     ui.add_space(12.0);
@@ -439,10 +440,11 @@ impl MailApp {
                         if let Some(b) = blocks.filter(|b| !b.is_empty()) {
                             // the formatted version, as the sender wrote it (wider than the card:
                             // it scrolls sideways inside it instead of pushing the card out)
-                            Frame::new().fill(BG()).corner_radius(CornerRadius::same(4)).inner_margin(Margin::same(12)).show(ui, |ui| {
+                            let body = Frame::new().fill(BG()).corner_radius(CornerRadius::same(4)).inner_margin(Margin::same(12)).show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                egui::ScrollArea::horizontal().id_salt(("card-html", x.id)).show(ui, |ui| self.render_html(ui, x, &b));
+                                egui::ScrollArea::horizontal().id_salt(("card-html", x.id)).show(ui, |ui| self.render_html(ui, x, &b)).inner_rect
                             });
+                            body_visible = ui.is_rect_visible(body.inner);
                         } else if body.is_empty() && x.partial && x.uid.is_some_and(|u| self.fetching_full.get(&(x.account, x.folder, u)) == Some(&false)) {
                             ui.horizontal(|ui| {
                                 ui.add(egui::Spinner::new().size(14.0).color(ACCENT()));
@@ -454,7 +456,8 @@ impl MailApp {
                             // very long texts are cut here; "Otwórz" shows the whole message
                             let cut: String = body.chars().take(8000).collect();
                             let more = cut.len() < body.len();
-                            ui.add(egui::Label::new(RichText::new(cut).size(13.5).color(TEXT())).selectable(true).wrap());
+                            let body = ui.add(egui::Label::new(RichText::new(cut).size(13.5).color(TEXT())).selectable(true).wrap());
+                            body_visible = ui.is_rect_visible(body.rect) && (x.html_path.is_empty() || !x.body.trim().is_empty());
                             if more {
                                 ui.label(RichText::new(t!("mail.list.body_cut")).size(12.5).color(MUTED()));
                             }
@@ -464,6 +467,13 @@ impl MailApp {
                         }
                     });
                 });
+                if !clicked && !x.on_disk && !x.partial && self.preview.is_none()
+                    && !self.reader_covered() && !self.in_background(ui.ctx()) && !crate::prof::reader_on()
+                    && !self.unreadable_bodies.contains(&x.id) && body_visible {
+                    if self.thread_unfolded.insert(x.id, false) == Some(true) && !x.read {
+                        self.actions.push(Action::SetRead(x.id, true));
+                    }
+                }
             });
         clicked
     }
@@ -501,8 +511,8 @@ impl MailApp {
         let max_h = if self.main_folded { (ui.available_height() - 70.0 - self.later_height(m.id)).max(60.0) } else { (ui.available_height() * 0.55).max(160.0) };
         egui::ScrollArea::vertical().id_salt(("thread", m.id)).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
             for x in &shown {
-                let unfolded = self.thread_unfolded.contains(&x.id);
-                if unfolded && x.on_disk {
+                let unfolded = self.thread_unfolded.contains_key(&x.id);
+                if unfolded && x.on_disk && !self.unreadable_bodies.contains(&x.id) {
                     self.ensure_body(x.id);
                 }
                 if unfolded {
@@ -515,10 +525,8 @@ impl MailApp {
                         // a formatted one opens in the email view, so it looks exactly as the open one
                         self.actions.push(Action::Select(x.id));
                     } else {
-                        self.thread_unfolded.insert(x.id);
-                        if !x.read {
-                            self.actions.push(Action::SetRead(x.id, true));
-                        }
+                        self.thread_unfolded.insert(x.id, !x.read);
+                        self.ensure_body(x.id);
                     }
                 }
             }
@@ -763,6 +771,10 @@ impl MailApp {
                 _ => None,
             };
         }
+        if std::env::var_os("POCZTA_OFFLINE").is_some() {
+            self.images.insert(key, ImgState::Failed);
+            return None;
+        }
         self.images.insert(key, ImgState::Loading);
         net::fetch_image(format!("{LOGO_URL}{domain}&sz=128"), self.img_tx.clone(), self.ctx.clone());
         None
@@ -835,7 +847,12 @@ impl MailApp {
         }
 
         // Only the rows on screen are drawn, so a mailbox of any size scrolls smoothly.
-        egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).show_viewport(ui, |ui, view| {
+        let mut scroll = egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]);
+        let bench_offset = crate::prof::reader_scroll_offset((vis.height + 8.0 - ui.available_height()).max(0.0));
+        if let Some(offset) = bench_offset {
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        let scroll = scroll.show_viewport(ui, |ui, view| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if vis.rows.is_empty() {
                 if self.loading.is_none() {
@@ -879,6 +896,9 @@ impl MailApp {
         if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
             egui::DragAndDrop::clear_payload(ui.ctx());
         }
+        if bench_offset.is_some() {
+            crate::prof::reader_scroll_frame(ui.ctx().cumulative_frame_nr(), scroll.state.clamped_offset().y);
+        }
         // a message being dragged: its subject follows the pointer
         let held = egui::DragAndDrop::payload::<DragMsg>(ui.ctx()).and_then(|d| self.msg(d.0).map(|m| m.subject.clone()));
         if let (Some(subject), Some(at)) = (held, ui.ctx().pointer_latest_pos()) {
@@ -911,18 +931,19 @@ impl MailApp {
             p.rect_filled(r, CornerRadius::same(3), HOVER());
         }
         let outgoing = matches!(m.folder, Folder::Sent | Folder::Drafts | Folder::Outbox);
+        let first = outgoing.then(|| crate::model::people_in(&m.to).into_iter().next()).flatten();
         let (who, avatar_name) = if outgoing {
             if m.to.is_empty() {
                 let none = t!("mail.list.no_recipient").into_owned();
                 (none.clone(), none)
             } else {
-                let name = split_address(m.to.split(',').next().unwrap_or("")).0;
+                let name = first.as_ref().map(|(name, _)| name.clone()).unwrap_or_default();
                 (t!("mail.list.to_label", name = name).into_owned(), name)
             }
         } else {
             (m.from_name.clone(), m.from_name.clone())
         };
-        let email = if outgoing { split_address(m.to.split(',').next().unwrap_or("")).1 } else { m.from_addr.clone() };
+        let email = if outgoing { first.map(|(_, email)| email).unwrap_or_default() } else { m.from_addr.clone() };
         self.avatar_or_logo(ui, Pos2::new(r.left() + 28.0, r.top() + 24.0), 17.0, &avatar_name, &email);
         let p = ui.painter();
         let x = r.left() + 56.0;
@@ -993,15 +1014,28 @@ impl MailApp {
     }
 
     pub(super) fn message_menu(&mut self, ui: &mut Ui, id: u64, read: bool, flagged: bool) {
-        if ui.button(t!("mail.list.menu_reply")).clicked() {
+        let scope = ui.scope_id().with(("message-menu", id));
+        ui.scope_builder(egui::UiBuilder::new().scope_id(scope), |ui| self.message_menu_items(ui, id, read, flagged));
+    }
+
+    fn message_menu_items(&mut self, ui: &mut Ui, id: u64, read: bool, flagged: bool) {
+        // A newly inserted or removed menu item cannot inherit a pressed item's ID.
+        macro_rules! item {
+            ($ui:expr, $key:expr, $button:expr) => {{
+                let item = $ui.scope_id().with($key);
+                $ui.scope_builder(egui::UiBuilder::new().scope_id(item), $button).inner
+            }};
+        }
+        let sending = self.sending.contains(&id) || self.editing_draft(id);
+        if item!(ui, "reply", |ui| ui.button(t!("mail.list.menu_reply"))).clicked() {
             self.actions.push(Action::Reply(id, false));
             ui.close();
         }
-        if ui.button(t!("mail.list.menu_reply_all")).clicked() {
+        if item!(ui, "reply-all", |ui| ui.button(t!("mail.list.menu_reply_all"))).clicked() {
             self.actions.push(Action::Reply(id, true));
             ui.close();
         }
-        if ui.button(t!("mail.list.menu_forward")).clicked() {
+        if item!(ui, "forward", |ui| ui.button(t!("mail.list.menu_forward"))).clicked() {
             self.actions.push(Action::Forward(id));
             ui.close();
         }
@@ -1011,9 +1045,8 @@ impl MailApp {
                 matches!(m.folder, Folder::Sent | Folder::Outbox) || (!me.is_empty() && m.from_addr.eq_ignore_ascii_case(me))
             }
         });
-        if mine
-            && ui
-                .button(t!("mail.list.menu_send_again"))
+        if mine && self.can_send_again(id)
+            && item!(ui, "send-again", |ui| ui.button(t!("mail.list.menu_send_again")))
                 .on_hover_text(t!("mail.list.menu_send_again_tip"))
                 .clicked()
         {
@@ -1023,56 +1056,55 @@ impl MailApp {
         ui.separator();
         // what a mail client's "To" field or a note needs, without retyping it
         if let Some((subject, sender)) = self.msg(id).map(|m| (m.subject.clone(), m.from_addr.clone())) {
-            for (label, text) in [(t!("mail.list.menu_copy_subject"), subject), (t!("mail.list.menu_copy_sender"), sender)] {
-                if !text.trim().is_empty() && ui.button(label).clicked() {
+            for (key, label, text) in [("copy-subject", t!("mail.list.menu_copy_subject"), subject), ("copy-sender", t!("mail.list.menu_copy_sender"), sender)] {
+                if !text.trim().is_empty() && item!(ui, key, |ui| ui.button(label)).clicked() {
                     ui.ctx().copy_text(text.clone());
                     self.flash(&t!("mail.list.copied", text = text));
                     ui.close();
                 }
             }
         }
-        if ui
-            .button(t!("mail.list.menu_copy_link_ai"))
+        if item!(ui, "copy-link-ai", |ui| ui.button(t!("mail.list.menu_copy_link_ai")))
             .on_hover_text(t!("mail.list.menu_copy_link_ai_tip"))
             .clicked()
         {
             self.actions.push(Action::CopyForAi(id));
             ui.close();
         }
-        if ui.button(t!("mail.list.menu_copy_text_ai")).on_hover_text(t!("mail.list.menu_copy_text_ai_tip")).clicked() {
+        if item!(ui, "copy-text-ai", |ui| ui.button(t!("mail.list.menu_copy_text_ai"))).on_hover_text(t!("mail.list.menu_copy_text_ai_tip")).clicked() {
             self.actions.push(Action::CopyTextForAi(id));
             ui.close();
         }
-        let tr_label = if self.show_translated.contains(&id) { t!("mail.list.menu_show_original") } else { t!("mail.list.menu_translate") };
-        if ui.button(tr_label).on_hover_text(t!("mail.list.menu_translate_tip")).clicked() {
+        let translated = self.show_translated.contains(&id);
+        let tr_label = if translated { t!("mail.list.menu_show_original") } else { t!("mail.list.menu_translate") };
+        if item!(ui, ("translate", translated), |ui| ui.button(tr_label)).on_hover_text(t!("mail.list.menu_translate_tip")).clicked() {
             self.actions.push(Action::Translate(id));
             ui.close();
         }
         // (by folder, not by sender: a fake "from you" is exactly what may need checking)
         let received = self.msg(id).is_some_and(|m| !matches!(m.folder, Folder::Sent | Folder::Outbox | Folder::Drafts));
-        if received && ui.button(t!("mail.list.menu_check_phishing")).on_hover_text(t!("mail.list.menu_check_phishing_tip")).clicked() {
+        if received && item!(ui, "phishing", |ui| ui.button(t!("mail.list.menu_check_phishing"))).on_hover_text(t!("mail.list.menu_check_phishing_tip")).clicked() {
             self.actions.push(Action::CheckPhishing(id));
             ui.close();
         }
         ui.separator();
-        if ui.button(if read { t!("mail.list.menu_mark_unread") } else { t!("mail.list.menu_mark_read") }).clicked() {
+        if item!(ui, ("read", read), |ui| ui.button(if read { t!("mail.list.menu_mark_unread") } else { t!("mail.list.menu_mark_read") })).clicked() {
             self.actions.push(Action::SetRead(id, !read));
             ui.close();
         }
-        if ui.button(if flagged { t!("mail.list.menu_unflag") } else { t!("mail.list.menu_flag") }).clicked() {
+        if item!(ui, ("flag", flagged), |ui| ui.button(if flagged { t!("mail.list.menu_unflag") } else { t!("mail.list.menu_flag") })).clicked() {
             self.actions.push(Action::ToggleFlag(id));
             ui.close();
         }
         let marked = self.prefs.no_reply_needed.contains(&id);
         let waiting = self.msg(id).is_some_and(|m| self.waits_for_reply(m));
         if marked {
-            if ui.button(t!("mail.list.menu_needs_reply")).on_hover_text(t!("mail.list.menu_needs_reply_tip")).clicked() {
+            if item!(ui, "needs-reply", |ui| ui.button(t!("mail.list.menu_needs_reply"))).on_hover_text(t!("mail.list.menu_needs_reply_tip")).clicked() {
                 self.actions.push(Action::NoReplyNeeded(id, false));
                 ui.close();
             }
         } else if waiting
-            && ui
-                .button(t!("mail.list.menu_no_reply"))
+            && item!(ui, "no-reply", |ui| ui.button(t!("mail.list.menu_no_reply")))
                 .on_hover_text(t!("mail.list.menu_no_reply_tip"))
                 .clicked()
         {
@@ -1080,22 +1112,22 @@ impl MailApp {
             ui.close();
         }
         let fav = self.msg(id).is_some_and(|m| m.labels.iter().any(|l| l == FAVOURITES));
-        if ui
-            .button(if fav { t!("mail.list.menu_unfav") } else { t!("mail.list.menu_fav") })
+        if item!(ui, ("favourites", fav), |ui| ui.button(if fav { t!("mail.list.menu_unfav") } else { t!("mail.list.menu_fav") }))
             .on_hover_text(t!("mail.list.menu_fav_tip"))
             .clicked()
         {
             self.actions.push(if fav { Action::RemoveTag(id, FAVOURITES.into()) } else { Action::AddTag(id, FAVOURITES.into()) });
             ui.close();
         }
-        ui.menu_button(t!("mail.list.menu_tags"), |ui| self.tag_menu(ui, id));
+        item!(ui, "tags", |ui| ui.menu_button(t!("mail.list.menu_tags"), |ui| self.tag_menu(ui, id)));
         // the person's own folders (dragging the message onto one does the same)
         if !self.prefs.my_folders.is_empty() {
             let (has, reaches) = self.msg(id).map(|m| (m.labels.clone(), self.labels_on_server(m))).unwrap_or_default();
-            ui.add_enabled_ui(reaches, |ui| {
+            item!(ui, ("my-folders", reaches), |ui| ui.add_enabled_ui(reaches, |ui| {
                 ui.menu_button(t!("mail.list.menu_to_folder"), |ui| {
                     for f in self.prefs.my_folders.clone() {
-                        if ui.add_enabled(!has.iter().any(|l| same_label(l, &f)), egui::Button::new(format!("{}  {}", ic::FOLDER, f))).clicked() {
+                        let enabled = !has.iter().any(|l| same_label(l, &f));
+                        if item!(ui, (&f, enabled), |ui| ui.add_enabled(enabled, egui::Button::new(format!("{}  {}", ic::FOLDER, f)))).clicked() {
                             self.actions.push(Action::AddTag(id, self.folder_label(&f, id)));
                             ui.close();
                         }
@@ -1103,22 +1135,22 @@ impl MailApp {
                 })
                 .response
                 .on_disabled_hover_text(t!("mail.list.menu_to_folder_off"));
-            });
+            }));
         }
         // a Gmail rule for the sender: only the main account signs in to Google
         let sender = self
             .msg(id)
-            .filter(|m| !mine && m.account == 0 && crate::google::ready(&self.store.account))
+            .filter(|m| !sending && !mine && m.account == 0 && crate::google::ready(&self.store.account))
             .map(|m| m.from_addr.trim().to_lowercase())
             .filter(|a| crate::google::blockable(a));
         if let Some(addr) = sender {
             // like Gmail's "Filter messages like these": the editor starts with the sender
-            if !self.rules_busy && crate::google::has_scope(&self.store.account, crate::google::SCOPE_RULES) && ui.button(t!("mail.rules.menu_rule")).clicked() {
+            if !self.rules_busy && crate::google::has_scope(&self.store.account, crate::google::SCOPE_RULES) && item!(ui, ("rule", &addr), |ui| ui.button(t!("mail.rules.menu_rule"))).clicked() {
                 self.rule_edit = Some(crate::google::RuleForm { from: addr.clone(), ..Default::default() });
                 self.rule_edit_error = None;
                 ui.close();
             }
-            ui.menu_button(format!("{}  {}", ic::BLOCKED, t!("mail.rules.menu_block")), |ui| {
+            item!(ui, ("block", &addr), |ui| ui.menu_button(format!("{}  {}", ic::BLOCKED, t!("mail.rules.menu_block")), |ui| {
                 ui.set_max_width(340.0);
                 ui.label(RichText::new(t!("mail.rules.menu_block_explain", addr = addr)).small().color(MUTED()));
                 if ui.button(t!("mail.rules.menu_block_confirm", addr = addr)).clicked() {
@@ -1126,18 +1158,22 @@ impl MailApp {
                     self.actions.push(Action::BlockSender(addr.clone()));
                     ui.close();
                 }
-            });
+            }));
         }
-        ui.menu_button(t!("mail.list.menu_move_to"), |ui| {
-            for f in Folder::ALL {
-                if ui.button(format!("{}  {}", f.icon(), f.name())).clicked() {
-                    self.actions.push(Action::Move(id, f));
-                    ui.close();
+        item!(ui, ("move", sending), |ui| ui.add_enabled_ui(!sending, |ui| {
+            ui.menu_button(t!("mail.list.menu_move_to"), |ui| {
+                for f in Folder::ALL {
+                    if !self.can_move_mail(id, f) { continue; }
+                    if item!(ui, f, |ui| ui.button(format!("{}  {}", f.icon(), f.name()))).clicked() {
+                        self.actions.push(Action::Move(id, f));
+                        ui.close();
+                    }
                 }
-            }
-        });
+            });
+        }));
         ui.separator();
-        if ui.button(t!("mail.list.menu_delete")).clicked() {
+        let folder = self.msg(id).map(|m| m.folder);
+        if item!(ui, ("delete", sending, folder), |ui| ui.add_enabled(!sending, egui::Button::new(t!("mail.list.menu_delete")))).clicked() {
             self.actions.push(Action::Delete(id));
             ui.close();
         }

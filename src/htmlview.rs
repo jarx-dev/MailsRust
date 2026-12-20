@@ -107,9 +107,10 @@ struct Fetcher {
 impl NetProvider<Resource> for Fetcher {
     fn fetch(&self, doc_id: usize, request: Request, handler: BoxedHandler<Resource>) {
         let url = request.url;
+        let offline = std::env::var_os("POCZTA_OFFLINE").is_some();
         match url.scheme() {
             "file" => {
-                if let Some(bytes) = url.to_file_path().ok().and_then(|p| std::fs::read(p).ok()) {
+                if let Some(bytes) = read_file_resource(&url, offline) {
                     handler.bytes(doc_id, bytes.into(), self.callback.clone());
                 }
             }
@@ -118,7 +119,7 @@ impl NetProvider<Resource> for Fetcher {
                     handler.bytes(doc_id, bytes.into(), self.callback.clone());
                 }
             }
-            "http" | "https" => {
+            "http" | "https" if !offline => {
                 let (callback, pending, wake) = (self.callback.clone(), self.pending.clone(), self.wake.clone());
                 pending.fetch_add(1, Ordering::SeqCst);
                 let address = url.to_string();
@@ -133,6 +134,28 @@ impl NetProvider<Resource> for Fetcher {
             _ => {}
         }
     }
+}
+
+pub(crate) fn read_file_resource(url: &url::Url, offline: bool) -> Option<Vec<u8>> {
+    let cache = offline.then(crate::model::cache_dir);
+    std::fs::read(file_resource_path(url, cache.as_deref())?).ok()
+}
+
+fn file_resource_path(url: &url::Url, cache: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let path = url.to_file_path().ok()?;
+    cache.is_none_or(|root| path.starts_with(root)).then_some(path)
+}
+
+#[test]
+fn offline_file_resources_must_be_in_the_test_cache() {
+    let sandbox = std::env::temp_dir();
+    let cache = sandbox.join("poczta-test").join("cache");
+    let inside = cache.join("inline.png");
+    let outside = sandbox.join("poczta-other").join("cache").join("inline.png");
+    let inside = url::Url::from_file_path(&inside).unwrap();
+    let outside = url::Url::from_file_path(&outside).unwrap();
+    assert!(file_resource_path(&inside, Some(&cache)).is_some());
+    assert!(file_resource_path(&outside, Some(&cache)).is_none());
 }
 
 /// One connection setup for all pictures (secure connections through Windows, kept open
