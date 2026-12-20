@@ -146,19 +146,16 @@ fn file_resource_path(url: &url::Url, cache: Option<&std::path::Path>) -> Option
     cache.is_none_or(|root| path.starts_with(root)).then_some(path)
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn offline_file_resources_must_be_in_the_test_cache() {
-        let sandbox = std::env::temp_dir();
-        let cache = sandbox.join("poczta-test").join("cache");
-        let inside = cache.join("inline.png");
-        let outside = sandbox.join("poczta-other").join("cache").join("inline.png");
-        let inside = url::Url::from_file_path(&inside).unwrap();
-        let outside = url::Url::from_file_path(&outside).unwrap();
-        assert!(super::file_resource_path(&inside, Some(&cache)).is_some());
-        assert!(super::file_resource_path(&outside, Some(&cache)).is_none());
-    }
+#[test]
+fn offline_file_resources_must_be_in_the_test_cache() {
+    let sandbox = std::env::temp_dir();
+    let cache = sandbox.join("poczta-test").join("cache");
+    let inside = cache.join("inline.png");
+    let outside = sandbox.join("poczta-other").join("cache").join("inline.png");
+    let inside = url::Url::from_file_path(&inside).unwrap();
+    let outside = url::Url::from_file_path(&outside).unwrap();
+    assert!(file_resource_path(&inside, Some(&cache)).is_some());
+    assert!(file_resource_path(&outside, Some(&cache)).is_none());
 }
 
 /// One connection setup for all pictures (secure connections through Windows, kept open

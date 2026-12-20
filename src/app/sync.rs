@@ -1717,7 +1717,7 @@ fn sent_uid_matches_recipients_and_complete_unique_content() {
     for order in [[0, 1], [1, 0]] {
         assert_eq!(take_sent_copy(&[b_on_disk.clone(), b.clone()], &order, &fetched_b), None);
     }
-    assert_eq!(take_sent_copy(&[b_on_disk.clone()], &[0], &fetched_b), Some(0));
+    assert_eq!(take_sent_copy(std::slice::from_ref(&b_on_disk), &[0], &fetched_b), Some(0));
     let other = Message { wire_id: std::num::NonZeroU64::new(2), ..b.clone() };
     assert_eq!(take_sent_copy(std::slice::from_ref(&other), &[0], &fetched_b), None);
     for order in [[0, 1], [1, 0]] {
