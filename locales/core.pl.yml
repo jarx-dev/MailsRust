@@ -7,6 +7,7 @@ core:
     cancelled: "Usunięto z kolejki wysyłki"
     retry_later: "Połączenie nie powiodło się. Kolejna próba za minutę."
     cancel: "Cofnij wysyłkę"
+    countdown: "Wysyłka za %{seconds} s"
     at: "Wysyłka %{time}"
     review: "Wysyłka niepotwierdzona. Sprawdź Wysłane przed ponownym wysłaniem."
     failed: "Nie wysłano wiadomości."
