@@ -7,6 +7,7 @@ core:
     cancelled: "Removed from the send queue"
     retry_later: "Connection failed. Retrying in a minute."
     cancel: "Undo send"
+    countdown: "Sending in %{seconds} s"
     at: "Sending %{time}"
     review: "Delivery unconfirmed. Check Sent before resending."
     failed: "Message was not sent."

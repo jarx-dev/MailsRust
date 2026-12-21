@@ -119,6 +119,14 @@ pub(super) fn delivery_imminent(queue: &std::collections::BTreeMap<u64, Delivery
     queue.values().any(|&state| matches!(state, Delivery::Waiting(at) if at > now && at <= now.saturating_add(10_000)))
 }
 
+// Sending waits for both clocks. Round up so an actionable message never shows 0 s.
+fn countdown(ms: i64, guard: std::time::Duration) -> Option<(u64, std::time::Duration)> {
+    let left = std::time::Duration::from_millis(ms.max(0) as u64).max(guard);
+    if left.is_zero() || left > std::time::Duration::from_secs(10) { return None; }
+    let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
+    Some((seconds, left - std::time::Duration::from_secs(seconds - 1)))
+}
+
 fn next_undo(deadlines: &mut HashMap<u64, std::time::Instant>, now: std::time::Instant) -> Option<std::time::Duration> {
     deadlines.retain(|_, deadline| *deadline > now);
     deadlines.values().min().map(|deadline| *deadline - now)
@@ -300,42 +308,58 @@ impl MailApp {
         }
         if self.store.deliveries.is_empty() || self.loading.is_some() || self.read_only || self.queue_save_error { return; }
         let now = Utc::now().timestamp_millis();
-        let candidates = || self.store.deliveries.iter()
-            .filter(|(id, _)| !self.sending.contains(id) && self.msg(**id).is_some_and(|m| m.folder == Folder::Outbox))
-            .map(|(&id, &state)| (id, state));
-        let mut rows: Vec<_> = candidates()
-            .filter(|(_, state)| matches!(state, Delivery::Waiting(at) if *at > now && *at <= now + 10_000))
-            .collect();
-        rows.sort_unstable_by_key(|(id, state)| match state {
+        let tick = std::time::Instant::now();
+        let mut rows = Vec::new();
+        let mut other = None;
+        for (&id, &state) in &self.store.deliveries {
+            if self.sending.contains(&id) || self.msg(id).is_none_or(|m| m.folder != Folder::Outbox) { continue; }
+            if let Delivery::Waiting(at) = state {
+                let guard = self.undo_deadlines.get(&id).map_or(std::time::Duration::ZERO, |end| end.saturating_duration_since(tick));
+                if let Some((seconds, delay)) = countdown(at.saturating_sub(now), guard) {
+                    ui.ctx().request_repaint_after(delay);
+                    rows.push((id, state, Some(seconds)));
+                    continue;
+                }
+                if at > now + 10_000 {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis((at - now - 10_000) as u64));
+                }
+            }
+            let priority = (Some(id) == self.selected, !matches!(state, Delivery::Waiting(_)), id);
+            if other.is_none_or(|(best, _)| priority > best) {
+                other = Some((priority, state));
+            }
+        }
+        rows.sort_unstable_by_key(|(id, state, _)| match state {
             Delivery::Waiting(at) => (*at, *id),
             _ => (0, *id),
         });
-        if let Some(row) = candidates()
-            .filter(|(_, state)| !matches!(state, Delivery::Waiting(at) if *at > now && *at <= now + 10_000))
-            .max_by_key(|(id, state)| (Some(*id) == self.selected, !matches!(state, Delivery::Waiting(_)), *id))
-            .filter(|(id, _)| rows.is_empty() || Some(*id) == self.selected)
-        {
-            rows.push(row);
+        if let Some(((_, _, id), state)) = other.filter(|((selected, _, _), _)| rows.is_empty() || *selected) {
+            rows.push((id, state, None));
         }
         if rows.is_empty() { return; }
         egui::Panel::top("outbox-status").show(ui, |ui| {
             egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                for (id, state) in rows {
-                    self.outbox_row(ui, id, state, now);
+                for (id, state, timer) in rows {
+                    self.outbox_row(ui, id, state, now, timer);
                 }
             });
         });
     }
 
-    fn outbox_row(&mut self, ui: &mut Ui, id: u64, state: Delivery, now: i64) {
+    fn outbox_row(&mut self, ui: &mut Ui, id: u64, state: Delivery, now: i64, timer: Option<u64>) {
         let m = self.msg(id).unwrap();
         let can_retry = state == Delivery::Failed && self.sender_matches(m);
         let subject = format!("{} · {}", m.to, m.subject);
         let label = match state {
-            Delivery::Waiting(at) if at <= now => t!("compose.status.saved_outbox").into_owned(),
             Delivery::Waiting(at) => {
-                let time = chrono::DateTime::from_timestamp_millis(at).map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default();
-                t!("core.outbox.at", time = time).into_owned()
+                if let Some(seconds) = timer {
+                    t!("core.outbox.countdown", seconds = seconds).into_owned()
+                } else if at <= now {
+                    t!("compose.status.saved_outbox").into_owned()
+                } else {
+                    let time = chrono::DateTime::from_timestamp_millis(at).map(|d| d.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_default();
+                    t!("core.outbox.at", time = time).into_owned()
+                }
             }
             Delivery::Review => t!("core.outbox.review").into_owned(),
             Delivery::Failed => t!("core.outbox.failed").into_owned(),
@@ -361,6 +385,16 @@ impl MailApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn countdown_tracks_the_later_deadline_and_wakes_on_second_boundaries() {
+        use std::time::Duration as D;
+        assert_eq!(countdown(10_001, D::ZERO), None);
+        assert_eq!(countdown(10_000, D::ZERO), Some((10, D::from_secs(1))));
+        assert_eq!(countdown(7_001, D::ZERO), Some((8, D::from_millis(1))));
+        assert_eq!(countdown(-100, D::from_millis(250)), Some((1, D::from_millis(250))));
+        assert_eq!(countdown(0, D::ZERO), None);
+    }
 
     #[test]
     fn forward_clock_jump_cannot_skip_the_local_undo_window() {

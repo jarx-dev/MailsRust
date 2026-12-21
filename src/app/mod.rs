@@ -1348,7 +1348,7 @@ tel.: 600-100-200".into();
         if app.shot.is_some() && start == "outbox" {
             if let Some(m) = app.store.messages.iter_mut().find(|m| m.folder == Folder::Sent) {
                 m.folder = Folder::Outbox;
-                app.store.deliveries.insert(m.id, crate::model::Delivery::Waiting(chrono::Utc::now().timestamp_millis() + 60_000));
+                app.store.deliveries.insert(m.id, crate::model::Delivery::Waiting(chrono::Utc::now().timestamp_millis() + 10_000));
                 app.selected = Some(m.id);
                 app.view = MailView::Folder(Folder::Outbox);
                 app.touched = true;
