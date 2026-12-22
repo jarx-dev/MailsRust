@@ -907,7 +907,8 @@ impl MailApp {
             crate::ai::save(s);
             self.ai_said = None;
         }
-        ui.horizontal(|ui| {
+        // wrapped: a long error in one line would push the window off the screen
+        ui.horizontal_wrapped(|ui| {
             let checking = self.ai_check.is_some();
             if ui.add_enabled(!checking, egui::Button::new(t!("ui.settings.gcal.check")).small()).clicked() {
                 let (tx, rx) = std::sync::mpsc::channel();

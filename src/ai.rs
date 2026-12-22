@@ -198,7 +198,8 @@ fn thinking(model: &str, effort: &str, body: &mut serde_json::Value) {
         }
         // no thinking: each model family has its own way of saying it
         _ if model.contains("sonnet-5-5") => body["thinking"] = serde_json::json!({"type": "between_tools"}),
-        _ if model.contains("opus-5-5") || model.contains("fable") || model.contains("mythos") => {
+        // these can't turn it off: the lowest effort is the closest
+        _ if ["sonnet-5-6", "opus-5-6", "opus-5-5", "fable", "mythos"].iter().any(|m| model.contains(m)) => {
             body["output_config"] = serde_json::json!({"effort": "low"});
         }
         _ => body["thinking"] = serde_json::json!({"type": "disabled"}),

@@ -405,7 +405,7 @@ pub fn run(args: &[String]) -> bool {
         // every model and thinking level once, through CLIProxy: accepted, and how long it takes
         let base = ai::load();
         let texts = vec!["Hello Jarek, thank you for your order.".to_string(), "Best regards".to_string()];
-        for model in ["claude-haiku-5-5", "claude-sonnet-5-5"] {
+        for model in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-sonnet-5-6"] {
             for effort in ai::EFFORTS {
                 let mut s = base.clone();
                 s.translate_model = model.into();
