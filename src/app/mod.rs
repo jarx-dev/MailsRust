@@ -906,7 +906,10 @@ impl MailApp {
             }
         }
         // test pictures: the AI settings, the Google Calendar window
-        app.ai_open = matches!(std::env::var("POCZTA_START").as_deref(), Ok("ai-settings" | "ai-agents"));
+        app.ai_open = matches!(std::env::var("POCZTA_START").as_deref(), Ok("ai-settings" | "ai-agents" | "ai-error"));
+        if std::env::var("POCZTA_START").as_deref() == Ok("ai-error") && app.shot.is_some() {
+            app.ai_said = Some(Err(t!("misc.ai.status_error", code = 400, body = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"".to_string() + &"a long answer of the proxy ".repeat(8)).into_owned()));
+        }
         if std::env::var("POCZTA_START").as_deref() == Ok("ai-agents") && app.shot.is_some() {
             // (agents' access switched on; a picture never starts the server, see `start_agents`)
             app.prefs.mcp_on = true;
